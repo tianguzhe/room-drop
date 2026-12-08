@@ -1,0 +1,647 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func makeTestPNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.Set(x, y, color.RGBA{R: uint8(x * 10), G: uint8(y * 10), B: 128, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func newTestHandler(t *testing.T, ttl time.Duration, maxImg, maxTotal int64) (http.Handler, *Store) {
+	t.Helper()
+	hub := NewHub()
+	store, err := NewStore(StoreConfig{
+		DataDir:       t.TempDir(),
+		RoomTTL:       ttl,
+		MaxImageBytes: maxImg,
+		MaxTotalBytes: maxTotal,
+	}, hub)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	srv, err := NewServer(store, hub)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	return srv.Handler(), store
+}
+
+type pipeResponseWriter struct {
+	header http.Header
+	pw     *io.PipeWriter
+	mu     sync.Mutex
+	code   int
+}
+
+func (p *pipeResponseWriter) Header() http.Header { return p.header }
+func (p *pipeResponseWriter) WriteHeader(statusCode int) {
+	p.mu.Lock()
+	p.code = statusCode
+	p.mu.Unlock()
+}
+func (p *pipeResponseWriter) Write(b []byte) (int, error) { return p.pw.Write(b) }
+func (p *pipeResponseWriter) Flush()                      {}
+
+func TestQRCodeFormatAndSVG(t *testing.T) {
+	// ISO/IEC 18004 standard format info for EC Level L (01) and Mask 0 is 0x77c4
+	if got := qrFormatBitsLevelL(0); got != 0x77c4 {
+		t.Fatalf("qrFormatBitsLevelL(0) = 0x%x, want 0x77c4", got)
+	}
+
+	// Verify Reed-Solomon remainder divides cleanly at alpha^0..alpha^(ecLen-1)
+	data := encodeQRDataBytes([]byte("https://send.example.com/r/abc123"), 55)
+	ec := reedSolomonEC(data, 15)
+	cw := append(data, ec...)
+	var root byte = 1
+	for i := 0; i < 15; i++ {
+		var syn byte
+		for _, c := range cw {
+			syn = gfMul(syn, root) ^ c
+		}
+		if syn != 0 {
+			t.Fatalf("non-zero RS syndrome at root %d: %d", i, syn)
+		}
+		root = gfMul(root, 2)
+	}
+
+	svg, err := generateQRSVG("https://send.example.com/r/test88")
+	if err != nil {
+		t.Fatalf("generateQRSVG: %v", err)
+	}
+	if !strings.HasPrefix(svg, "<svg ") || !strings.HasSuffix(svg, "</svg>") {
+		t.Fatalf("unexpected svg output")
+	}
+
+	// ISO/IEC 18004 standard 18-bit version info for Version 7 is 0x07C94
+	if got := qrVersionBits(7); got != 0x07C94 {
+		t.Fatalf("qrVersionBits(7) = 0x%x, want 0x07c94", got)
+	}
+
+	// Long Chinese room URL (>200 bytes when URL-encoded -> exercises V9/V10 multi-block RS & 16-bit length)
+	longChineseURL := "https://send.example.com/r/" + url.PathEscape("产品研发中心前端后端联调专用会议室一二三")
+	if len(longChineseURL) < 180 {
+		t.Fatalf("expected long encoded URL, got %d bytes", len(longChineseURL))
+	}
+	svgLong, err := generateQRSVG(longChineseURL)
+	if err != nil {
+		t.Fatalf("generateQRSVG long Chinese URL (%d bytes): %v", len(longChineseURL), err)
+	}
+	if !strings.HasPrefix(svgLong, "<svg ") || !strings.HasSuffix(svgLong, "</svg>") {
+		t.Fatalf("unexpected long svg output")
+	}
+}
+
+func TestTextImageAndLifecycle(t *testing.T) {
+	h, _ := newTestHandler(t, 2*time.Hour, 20<<20, 2<<30)
+	room := "设计部-101"
+	escaped := url.PathEscape(room)
+
+	// 1. Send text message
+	body := `{"text":"你好，这是跨网测试 https://example.com","clientId":"dev-1"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/rooms/"+escaped+"/text", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("post text status = %d, want 201 (%s)", rec.Code, rec.Body.String())
+	}
+	var textRes struct {
+		Message Message `json:"message"`
+	}
+	_ = json.NewDecoder(rec.Body).Decode(&textRes)
+	if textRes.Message.ID == "" || textRes.Message.Type != "text" {
+		t.Fatalf("unexpected text message: %+v", textRes.Message)
+	}
+
+	// 2. Upload original PNG image
+	pngBytes := makeTestPNG(t, 16, 16)
+	var mp bytes.Buffer
+	mw := multipart.NewWriter(&mp)
+	_ = mw.WriteField("clientId", "dev-2")
+	fw, _ := mw.CreateFormFile("file", "截图测试.png")
+	_, _ = fw.Write(pngBytes)
+	_ = mw.Close()
+
+	req = httptest.NewRequest(http.MethodPost, "/api/rooms/"+escaped+"/images", &mp)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("post image status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var imgRes struct {
+		Messages []Message `json:"messages"`
+	}
+	_ = json.NewDecoder(rec.Body).Decode(&imgRes)
+	if len(imgRes.Messages) != 1 {
+		t.Fatalf("expected 1 uploaded image, got %d", len(imgRes.Messages))
+	}
+	imgMsg := imgRes.Messages[0]
+
+	// 3. Verify original image bytes preserved and download header set
+	req = httptest.NewRequest(http.MethodGet, imgMsg.DownloadURL, nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("download image status = %d", rec.Code)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), pngBytes) {
+		t.Fatalf("downloaded image bytes differ from original")
+	}
+	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, "attachment") {
+		t.Fatalf("expected attachment Content-Disposition, got %q", cd)
+	}
+
+	// 4. Reject SVG upload (XSS protection)
+	var svgMP bytes.Buffer
+	smw := multipart.NewWriter(&svgMP)
+	sfw, _ := smw.CreateFormFile("file", "evil.svg")
+	_, _ = sfw.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`))
+	_ = smw.Close()
+	req = httptest.NewRequest(http.MethodPost, "/api/rooms/"+escaped+"/images", &svgMP)
+	req.Header.Set("Content-Type", smw.FormDataContentType())
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected SVG to be rejected with 400, got %d", rec.Code)
+	}
+
+	// 5. Delete single message and clear room
+	req = httptest.NewRequest(http.MethodDelete, "/api/rooms/"+escaped+"/messages/"+textRes.Message.ID, nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete message failed: status=%d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodDelete, "/api/rooms/"+escaped, nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear room failed: status=%d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/rooms/"+escaped, nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	var snap RoomSnapshot
+	_ = json.NewDecoder(rec.Body).Decode(&snap)
+	if len(snap.Messages) != 0 {
+		t.Fatalf("expected empty room after clear, got %d messages", len(snap.Messages))
+	}
+}
+
+func TestSSERealtimeBroadcast(t *testing.T) {
+	h, _ := newTestHandler(t, 2*time.Hour, 20<<20, 2<<30)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pr, pw := io.Pipe()
+	prw := &pipeResponseWriter{header: make(http.Header), pw: pw}
+	sseReq := httptest.NewRequest(http.MethodGet, "/api/rooms/live1/events", nil).WithContext(ctx)
+
+	go func() {
+		h.ServeHTTP(prw, sseReq)
+		_ = pw.Close()
+	}()
+
+	reader := bufio.NewReader(pr)
+	gotInit := false
+	for i := 0; i < 10; i++ {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read sse init: %v", err)
+		}
+		if strings.HasPrefix(line, "event: init") {
+			gotInit = true
+			break
+		}
+	}
+	if !gotInit {
+		t.Fatalf("did not receive init event")
+	}
+
+	// Send a text message and verify SSE pushes it immediately
+	postReq := httptest.NewRequest(http.MethodPost, "/api/rooms/live1/text", strings.NewReader(`{"text":"hello realtime","clientId":"c1"}`))
+	postReq.Header.Set("Content-Type", "application/json")
+	postRec := httptest.NewRecorder()
+	h.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusCreated {
+		t.Fatalf("post text status = %d", postRec.Code)
+	}
+
+	gotMsg := false
+	for i := 0; i < 20; i++ {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read sse msg: %v", err)
+		}
+		if strings.Contains(line, "hello realtime") {
+			gotMsg = true
+			break
+		}
+	}
+	cancel()
+	_ = pr.Close()
+	if !gotMsg {
+		t.Fatalf("did not receive realtime message over SSE")
+	}
+}
+
+func TestExpirationAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	hub := NewHub()
+	store, err := NewStore(StoreConfig{
+		DataDir:       dir,
+		RoomTTL:       150 * time.Millisecond,
+		MaxImageBytes: 20 << 20,
+		MaxTotalBytes: 2 << 30,
+	}, hub)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	if _, _, err := store.AddText("r1", "c1", "测试机", "persist me"); err != nil {
+		t.Fatalf("AddText: %v", err)
+	}
+	if _, err := store.SetSyncHistory("r1", true); err != nil {
+		t.Fatalf("SetSyncHistory: %v", err)
+	}
+
+	// Reload before TTL -> message survives
+	store2, err := NewStore(StoreConfig{
+		DataDir:       dir,
+		RoomTTL:       150 * time.Millisecond,
+		MaxImageBytes: 20 << 20,
+		MaxTotalBytes: 2 << 30,
+	}, hub)
+	if err != nil {
+		t.Fatalf("reload NewStore: %v", err)
+	}
+	snap, err := store2.GetSnapshot("r1")
+	if err != nil || len(snap.Messages) != 1 || snap.Messages[0].Text != "persist me" {
+		t.Fatalf("expected persisted message, got %+v err=%v", snap, err)
+	}
+
+	// Wait past TTL -> cleanup removes it
+	time.Sleep(200 * time.Millisecond)
+	if n := store2.CleanupExpired(); n != 1 {
+		t.Fatalf("CleanupExpired = %d, want 1", n)
+	}
+	snap, _ = store2.GetSnapshot("r1")
+	if len(snap.Messages) != 0 {
+		t.Fatalf("expected empty room after expiry, got %d", len(snap.Messages))
+	}
+}
+
+func TestWebRTCSignalingDelivery(t *testing.T) {
+	h, _ := newTestHandler(t, 2*time.Hour, 20<<20, 2<<30)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pr, pw := io.Pipe()
+	prw := &pipeResponseWriter{header: make(http.Header), pw: pw}
+	sseReq := httptest.NewRequest(http.MethodGet, "/api/rooms/p2proom/events?peerId=peer-b", nil).WithContext(ctx)
+	go func() {
+		h.ServeHTTP(prw, sseReq)
+		_ = pw.Close()
+	}()
+
+	reader := bufio.NewReader(pr)
+	for i := 0; i < 10; i++ {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read sse init: %v", err)
+		}
+		if strings.HasPrefix(line, "event: init") {
+			break
+		}
+	}
+
+	// Send an offer from peer-a to peer-b
+	sigBody := `{"from":"peer-a","to":"peer-b","type":"offer","data":{"type":"offer","sdp":"v=0"}}`
+	sigReq := httptest.NewRequest(http.MethodPost, "/api/rooms/p2proom/signal", strings.NewReader(sigBody))
+	sigReq.Header.Set("Content-Type", "application/json")
+	sigRec := httptest.NewRecorder()
+	h.ServeHTTP(sigRec, sigReq)
+	if sigRec.Code != http.StatusOK {
+		t.Fatalf("signal status = %d: %s", sigRec.Code, sigRec.Body.String())
+	}
+
+	gotSignal := false
+	for i := 0; i < 20; i++ {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read sse signal: %v", err)
+		}
+		if strings.Contains(line, `"from":"peer-a"`) && strings.Contains(line, `"type":"offer"`) {
+			gotSignal = true
+			break
+		}
+	}
+	cancel()
+	_ = pr.Close()
+	if !gotSignal {
+		t.Fatalf("did not receive targeted WebRTC signal event")
+	}
+}
+
+func TestSecurityAndStreamingLimits(t *testing.T) {
+	// 1. Streaming image upload rejects oversized image & leaves no temp files
+	h, store := newTestHandler(t, 2*time.Hour, 1024, 2<<30)
+	bigPNG := makeTestPNG(t, 64, 64)
+	if len(bigPNG) <= 1024 {
+		// Pad valid PNG bytes past 1024 bytes to test size cap
+		bigPNG = append(bigPNG, bytes.Repeat([]byte{0}, 1500)...)
+	}
+	var mp bytes.Buffer
+	mw := multipart.NewWriter(&mp)
+	fw, _ := mw.CreateFormFile("file", "big.png")
+	_, _ = fw.Write(bigPNG)
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/rooms/rlimit/images", &mp)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized image status = %d, want 413 (%s)", rec.Code, rec.Body.String())
+	}
+	entries, _ := os.ReadDir(store.roomsDir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".upload-") {
+			t.Fatalf("temp upload file leaked: %s", e.Name())
+		}
+	}
+
+	// 2. /static/ directory listing must return 404, while /static/app.js returns 200
+	req = httptest.NewRequest(http.MethodGet, "/static/", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /static/ status = %d, want 404", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/static/app.js", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /static/app.js status = %d, want 200", rec.Code)
+	}
+
+	// 3. clientIP ignores spoofed X-Forwarded-For from public IP, trusts it from loopback
+	pubReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	pubReq.RemoteAddr = "203.0.113.9:54321"
+	pubReq.Header.Set("X-Forwarded-For", "1.2.3.4")
+	if got := clientIP(pubReq); got != "203.0.113.9" {
+		t.Fatalf("clientIP(public) = %q, want 203.0.113.9", got)
+	}
+
+	proxyReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	proxyReq.RemoteAddr = "127.0.0.1:54321"
+	proxyReq.Header.Set("X-Real-IP", "198.51.100.7")
+	if got := clientIP(proxyReq); got != "198.51.100.7" {
+		t.Fatalf("clientIP(loopback) = %q, want 198.51.100.7", got)
+	}
+}
+
+func TestPeerRenameBroadcast(t *testing.T) {
+	h, _ := newTestHandler(t, 2*time.Hour, 20<<20, 2<<30)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pr, pw := io.Pipe()
+	prw := &pipeResponseWriter{header: make(http.Header), pw: pw}
+	sseReq := httptest.NewRequest(http.MethodGet, "/api/rooms/rname/events?peerId=p-1&device=Mac&name=Mac", nil).WithContext(ctx)
+	go func() {
+		h.ServeHTTP(prw, sseReq)
+		_ = pw.Close()
+	}()
+
+	reader := bufio.NewReader(pr)
+	for i := 0; i < 10; i++ {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read init: %v", err)
+		}
+		if strings.HasPrefix(line, "event: init") {
+			break
+		}
+	}
+
+	renameReq := httptest.NewRequest(http.MethodPost, "/api/rooms/rname/rename", strings.NewReader(`{"peerId":"p-1","name":"办公电脑"}`))
+	renameReq.Header.Set("Content-Type", "application/json")
+	renameRec := httptest.NewRecorder()
+	h.ServeHTTP(renameRec, renameReq)
+	if renameRec.Code != http.StatusOK {
+		t.Fatalf("rename status = %d: %s", renameRec.Code, renameRec.Body.String())
+	}
+
+	gotRename := false
+	for i := 0; i < 20; i++ {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read rename event: %v", err)
+		}
+		if strings.Contains(line, `"action":"rename"`) && strings.Contains(line, "办公电脑") {
+			gotRename = true
+			break
+		}
+	}
+	cancel()
+	_ = pr.Close()
+	if !gotRename {
+		t.Fatalf("did not receive rename presence broadcast")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestBarkNotifications(t *testing.T) {
+	var mu sync.Mutex
+	var payloads []barkPayload
+
+	mockTransport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var p barkPayload
+		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+			t.Errorf("decode bark payload: %v", err)
+		}
+		mu.Lock()
+		payloads = append(payloads, p)
+		mu.Unlock()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"code":200}`)),
+			Header:     make(http.Header),
+		}, nil
+	})
+
+	bark := NewBarkNotifier(BarkConfig{
+		Endpoint:      "https://api.day.app/testkey",
+		Group:         "RoomDrop",
+		PublicBaseURL: "https://send.example.com",
+	}, mockTransport)
+
+	hub := NewHub()
+	store, err := NewStore(StoreConfig{
+		DataDir:       t.TempDir(),
+		RoomTTL:       120 * time.Millisecond,
+		MaxImageBytes: 20 << 20,
+		MaxTotalBytes: 2 << 30,
+	}, hub)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	srv, err := NewServerWithBark(store, hub, bark)
+	if err != nil {
+		t.Fatalf("NewServerWithBark: %v", err)
+	}
+	h := srv.Handler()
+
+	// 1. First device opens new room -> triggers "create"
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	pr1, pw1 := io.Pipe()
+	go func() {
+		h.ServeHTTP(&pipeResponseWriter{header: make(http.Header), pw: pw1},
+			httptest.NewRequest(http.MethodGet, "/api/rooms/bark666/events?peerId=p1&device=Mac&name=Mac", nil).WithContext(ctx1))
+		_ = pw1.Close()
+	}()
+	r1 := bufio.NewReader(pr1)
+	for i := 0; i < 10; i++ {
+		line, _ := r1.ReadString('\n')
+		if strings.HasPrefix(line, "event: init") {
+			break
+		}
+	}
+
+	// 2. Second device joins -> triggers "join"
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	pr2, pw2 := io.Pipe()
+	go func() {
+		h.ServeHTTP(&pipeResponseWriter{header: make(http.Header), pw: pw2},
+			httptest.NewRequest(http.MethodGet, "/api/rooms/bark666/events?peerId=p2&device=iPhone&name=iPhone", nil).WithContext(ctx2))
+		_ = pw2.Close()
+	}()
+	r2 := bufio.NewReader(pr2)
+	for i := 0; i < 10; i++ {
+		line, _ := r2.ReadString('\n')
+		if strings.HasPrefix(line, "event: init") {
+			break
+		}
+	}
+
+	cancel1()
+	cancel2()
+	_ = pr1.Close()
+	_ = pr2.Close()
+
+	// 3. Add a message then clear -> triggers "clear"
+	if _, _, err := store.AddText("bark666", "c1", "Mac", "hi"); err != nil {
+		t.Fatalf("AddText: %v", err)
+	}
+	if err := store.ClearRoom("bark666"); err != nil {
+		t.Fatalf("ClearRoom: %v", err)
+	}
+
+	// 4. Add a message then expire -> triggers "expire"
+	if _, _, err := store.AddText("bark777", "c1", "Mac", "expire soon"); err != nil {
+		t.Fatalf("AddText: %v", err)
+	}
+	time.Sleep(160 * time.Millisecond)
+	if n := store.CleanupExpired(); n != 1 {
+		t.Fatalf("CleanupExpired = %d, want 1", n)
+	}
+
+	// Drain all queued notifications cleanly
+	bark.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(payloads) != 4 {
+		t.Fatalf("got %d bark notifications, want 4: %+v", len(payloads), payloads)
+	}
+	wantTitles := []string{
+		"RoomDrop · 新建房间",
+		"RoomDrop · 新设备加入",
+		"RoomDrop · 房间已清空",
+		"RoomDrop · 房间到期销毁",
+	}
+	for i, want := range wantTitles {
+		if payloads[i].Title != want {
+			t.Fatalf("payload[%d].Title = %q, want %q", i, payloads[i].Title, want)
+		}
+		if payloads[i].Group != "RoomDrop" || !strings.HasPrefix(payloads[i].URL, "https://send.example.com/r/") {
+			t.Fatalf("unexpected payload[%d] metadata: %+v", i, payloads[i])
+		}
+	}
+}
+
+func TestRoomHistorySyncPrivacy(t *testing.T) {
+	h, store := newTestHandler(t, 2*time.Hour, 20<<20, 2<<30)
+
+	if _, _, err := store.AddText("priv1", "c1", "Mac", "secret before join"); err != nil {
+		t.Fatalf("AddText: %v", err)
+	}
+
+	// Default: syncHistory is OFF -> new visitor cannot fetch previous messages
+	req := httptest.NewRequest(http.MethodGet, "/api/rooms/priv1", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	var snap RoomSnapshot
+	_ = json.NewDecoder(rec.Body).Decode(&snap)
+	if snap.SyncHistory {
+		t.Fatalf("expected SyncHistory=false by default")
+	}
+	if len(snap.Messages) != 0 {
+		t.Fatalf("expected 0 messages when SyncHistory=false, got %d", len(snap.Messages))
+	}
+
+	// Enable history sync via POST /settings -> previous messages become visible
+	setReq := httptest.NewRequest(http.MethodPost, "/api/rooms/priv1/settings", strings.NewReader(`{"syncHistory":true}`))
+	setReq.Header.Set("Content-Type", "application/json")
+	setRec := httptest.NewRecorder()
+	h.ServeHTTP(setRec, setReq)
+	if setRec.Code != http.StatusOK {
+		t.Fatalf("settings status = %d: %s", setRec.Code, setRec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/rooms/priv1", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	snap = RoomSnapshot{}
+	_ = json.NewDecoder(rec.Body).Decode(&snap)
+	if !snap.SyncHistory || len(snap.Messages) != 1 || snap.Messages[0].Text != "secret before join" {
+		t.Fatalf("expected 1 message after enabling syncHistory, got %+v", snap)
+	}
+}

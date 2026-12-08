@@ -1,0 +1,10 @@
+/data
+/roomdrop
+/roomdrop-*
+/caddy_data
+/caddy_config
+.env
+.DS_Store
+._*
+*.bak
+*.log

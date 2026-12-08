@@ -1,0 +1,19 @@
+services:
+  roomdrop:
+    build: .
+    container_name: roomdrop
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9444:9444"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - ADDR=:9444
+      - DATA_DIR=/app/data
+      - ROOM_TTL_SECONDS=7200
+      - MAX_IMAGE_BYTES=20971520
+      - MAX_TOTAL_BYTES=2147483648
+      - PUBLIC_BASE_URL=https://send.example.com
+      - BARK_GROUP=RoomDrop
+      # - BARK_URL=https://api.day.app/YOUR_KEY
+      # - BARK_EVENTS=create,join,clear,expire,evict

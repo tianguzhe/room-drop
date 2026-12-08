@@ -1,0 +1,14 @@
+.git
+.gitignore
+.DS_Store
+._*
+.env
+data
+caddy_data
+caddy_config
+deploy
+roomdrop
+roomdrop-*
+README.md
+*.bak
+*.log

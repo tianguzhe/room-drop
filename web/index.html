@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="theme-color" content="#ffffff" />
+  <title>RoomDrop · 跨网图片文字快传</title>
+  <link rel="stylesheet" href="/static/style.css?v=12" />
+</head>
+<body>
+  <!-- Toast -->
+  <div id="toast" class="toast" aria-live="polite"></div>
+
+  <!-- Home View -->
+  <main id="homeView" class="home-view hidden">
+    <div class="home-card">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="17 8 12 3 7 8"/>
+            <line x1="12" y1="3" x2="12" y2="15"/>
+          </svg>
+        </div>
+        <div>
+          <h1>RoomDrop</h1>
+          <p class="subtitle">跨网房间快传 · 仅图片与文字</p>
+        </div>
+      </div>
+
+      <p class="home-desc">
+        输入任意房间号即可进入（不存在则自动新建）。全员在线且 <b>⚡ P2P 直连</b> 时支持直传任意文件与原图；离线或受限时自动切服务器中转（仅图片与文字，2 小时自动销毁）。
+      </p>
+
+      <form id="joinForm" class="join-form">
+        <label class="sr-only" for="roomInput">房间号</label>
+        <input
+          id="roomInput"
+          type="text"
+          maxlength="32"
+          autocomplete="off"
+          placeholder="输入房间号（支持数字/字母/中文）"
+          required
+        />
+        <button type="submit" class="btn btn-primary btn-block">进入 / 新建房间</button>
+      </form>
+
+      <div class="divider"><span>或者</span></div>
+
+      <button id="randomRoomBtn" type="button" class="btn btn-secondary btn-block">
+        随机新建 6 位房间
+      </button>
+
+      <section id="recentSection" class="recent-section hidden">
+        <div class="recent-header">
+          <span>最近使用的房间（仅保存在本机）</span>
+          <button id="clearRecentBtn" type="button" class="text-btn">清空记录</button>
+        </div>
+        <div id="recentList" class="recent-list"></div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Room View -->
+  <section id="roomView" class="room-view hidden">
+    <header class="room-header">
+      <div class="header-left">
+        <button id="backHomeBtn" type="button" class="icon-btn" title="返回首页" aria-label="返回首页">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="15 18 9 12 15 6"/>
+          </svg>
+        </button>
+        <div class="room-meta">
+          <div class="room-title-row">
+            <button id="roomTitleBtn" type="button" class="room-title-btn" title="点击打开房间设置（历史记录同步开关）">
+              <span id="roomTitle" class="room-title">房间</span>
+              <span id="privacyLock" class="privacy-lock" aria-hidden="true">🔒</span>
+            </button>
+            <span id="modeBadge" class="mode-badge relay">☁️ 中转</span>
+          </div>
+          <div class="room-status-row">
+            <button id="onlineBtn" type="button" class="online-pill" title="查看在线设备 / 修改本房间昵称">
+              <span id="connDot" class="conn-dot"></span>
+              <span id="onlineText">连接中</span>
+              <span class="online-caret" aria-hidden="true">▾</span>
+            </button>
+            <span id="ttlText" class="ttl-text">2 小时无活动自动清空</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <button id="qrBtn" type="button" class="icon-btn" title="房间二维码" aria-label="房间二维码">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="7" height="7"/>
+            <rect x="14" y="3" width="7" height="7"/>
+            <rect x="3" y="14" width="7" height="7"/>
+            <path d="M14 14h3v3h-3zM20 14v3h-3M14 20h6"/>
+          </svg>
+        </button>
+        <button id="copyLinkBtn" type="button" class="icon-btn" title="复制房间链接" aria-label="复制房间链接">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+          </svg>
+        </button>
+        <button id="clearRoomBtn" type="button" class="icon-btn danger" title="清空房间" aria-label="清空房间">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="3 6 5 6 21 6"/>
+            <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+            <path d="M10 11v6M14 11v6"/>
+            <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Join / Leave Presence Banner -->
+    <div id="presenceBanner" class="presence-banner hidden" role="status" aria-live="polite">
+      <span id="presenceBannerText" class="presence-banner-text"></span>
+      <button id="presenceBannerClose" type="button" class="presence-banner-close" aria-label="关闭通知">✕</button>
+    </div>
+
+    <div id="messagesContainer" class="messages-container">
+      <div id="emptyState" class="empty-state">
+        <div class="empty-icon">💬</div>
+        <p class="empty-title">房间已就绪</p>
+        <p class="empty-sub">支持发送文字、原图与 <b>Ctrl+V / Cmd+V</b> 粘贴截图；全员进入 <b>⚡ P2P 直连</b> 后可点击 📎 或拖拽直传任意文件。</p>
+      </div>
+      <div id="messageList" class="message-list"></div>
+    </div>
+
+    <div id="rxBar" class="upload-bar rx-bar hidden">
+      <div class="upload-bar-info">
+        <span id="rxBarText" class="upload-bar-text">⚡ P2P 正在接收...</span>
+        <span id="rxBarPct">0%</span>
+      </div>
+      <div class="upload-track">
+        <div id="rxFill" class="upload-fill rx-fill"></div>
+      </div>
+    </div>
+
+    <div id="uploadBar" class="upload-bar hidden">
+      <div class="upload-bar-info">
+        <span id="uploadBarText" class="upload-bar-text">正在上传原图...</span>
+        <div class="upload-bar-right">
+          <span id="uploadBarPct">0%</span>
+          <button id="cancelUploadBtn" type="button" class="cancel-upload-btn hidden">取消</button>
+        </div>
+      </div>
+      <div class="upload-track">
+        <div id="uploadFill" class="upload-fill"></div>
+      </div>
+    </div>
+
+    <footer class="composer">
+      <input id="imageInput" type="file" accept="image/*" multiple class="sr-only" />
+      <input id="fileInput" type="file" multiple class="sr-only" />
+      <label for="imageInput" id="pickImageBtn" class="composer-icon-btn" title="发送图片（支持多选，原图不压缩，单张最大 20MB）" aria-label="发送图片">
+        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
+          <circle cx="8.5" cy="8.5" r="1.5"/>
+          <polyline points="21 15 16 10 5 21"/>
+        </svg>
+      </label>
+      <label for="fileInput" id="pickFileBtn" class="composer-icon-btn locked" title="仅 ⚡ P2P 直连时可传任意文件（中转模式仅支持图片）" aria-label="发送文件">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+        </svg>
+      </label>
+      <textarea
+        id="textInput"
+        rows="1"
+        placeholder="输入文字..."
+      ></textarea>
+      <button id="sendTextBtn" type="button" class="btn btn-primary send-btn">发送</button>
+    </footer>
+
+    <!-- Drag & Drop Overlay -->
+    <div id="dropOverlay" class="drop-overlay hidden">
+      <div class="drop-box">
+        <div class="drop-icon">📎</div>
+        <p id="dropOverlayText">松开即可发送原图到当前房间</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Room Settings Modal -->
+  <div id="roomSettingsModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="roomSettingsTitle">
+    <div class="modal-backdrop" data-close="roomSettingsModal"></div>
+    <div class="modal-card peers-modal-card">
+      <div class="modal-header">
+        <h3 id="roomSettingsTitle">房间设置</h3>
+        <button type="button" class="icon-btn" data-close="roomSettingsModal" aria-label="关闭">✕</button>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-copy">
+          <div class="setting-title">向新加入设备同步历史记录</div>
+          <div id="syncHistoryDesc" class="setting-desc">
+            当前已关闭（隐私保护）：新进房间的设备看不到之前的聊天与文件，仅接收加入后的新消息。
+          </div>
+        </div>
+        <label class="switch" aria-label="向新加入设备同步历史记录">
+          <input id="syncHistoryToggle" type="checkbox" />
+          <span class="switch-slider"></span>
+        </label>
+      </div>
+
+      <p class="setting-footnote">
+        点击顶部的房间名称可随时开关此选项，修改会实时同步给房内所有设备。
+      </p>
+    </div>
+  </div>
+
+  <!-- Online Peers & Nickname Modal -->
+  <div id="peersModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="peersModalTitle">
+    <div class="modal-backdrop" data-close="peersModal"></div>
+    <div class="modal-card peers-modal-card">
+      <div class="modal-header">
+        <h3 id="peersModalTitle">在线设备</h3>
+        <button type="button" class="icon-btn" data-close="peersModal" aria-label="关闭">✕</button>
+      </div>
+
+      <div class="nickname-section">
+        <label class="nickname-label" for="nicknameInput">我在本房间的名字（自动保存）</label>
+        <form id="nicknameForm" class="nickname-form">
+          <input id="nicknameInput" type="text" maxlength="24" autocomplete="off" placeholder="例如：办公电脑 / 我的手机" />
+          <button type="submit" class="btn btn-primary btn-sm">保存</button>
+        </form>
+      </div>
+
+      <div class="peers-section-title">当前房内设备</div>
+      <div id="peersList" class="peers-list"></div>
+    </div>
+  </div>
+
+  <!-- QR Modal -->
+  <div id="qrModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="qrModalTitle">
+    <div class="modal-backdrop" data-close="qrModal"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="qrModalTitle">扫码加入同一房间</h3>
+        <button type="button" class="icon-btn" data-close="qrModal" aria-label="关闭">✕</button>
+      </div>
+      <div class="qr-box">
+        <img id="qrImage" alt="房间二维码" />
+      </div>
+      <div id="qrRoomLink" class="qr-link"></div>
+      <button id="qrCopyBtn" type="button" class="btn btn-primary btn-block">复制房间链接</button>
+    </div>
+  </div>
+
+  <!-- Image Lightbox -->
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true">
+    <div class="lightbox-top">
+      <span id="lightboxName" class="lightbox-name"></span>
+      <div class="lightbox-actions">
+        <a id="lightboxDownload" class="btn btn-primary btn-sm" download>下载原图</a>
+        <button id="lightboxClose" type="button" class="lightbox-close" aria-label="关闭">✕</button>
+      </div>
+    </div>
+    <div id="lightboxStage" class="lightbox-stage">
+      <img id="lightboxImg" alt="原图预览" />
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=12"></script>
+</body>
+</html>

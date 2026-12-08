@@ -1,0 +1,29 @@
+# Nginx Stream 443 端口纯 L4 TCP SNI 分流示例
+# 当服务器 443 端口需要同时承载 RoomDrop 与其他 TLS 服务（如代理节点）时使用。
+# 原理：仅窥探 TLS ClientHello 的 SNI 域名，不解密流量，原样 TCP 透传。
+
+user  nginx;
+worker_processes  auto;
+error_log  /dev/stderr warn;
+pid        /tmp/nginx.pid;
+
+events {
+    worker_connections  1024;
+}
+
+stream {
+    map $ssl_preread_server_name $sni_upstream {
+        send.example.com   127.0.0.1:2096;   # RoomDrop (Caddy)
+        other.example.com  127.0.0.1:10443;  # 其他共用 443 的 TLS 服务
+        default            127.0.0.1:10443;
+    }
+
+    server {
+        listen 443;
+        listen [::]:443;
+        ssl_preread on;
+        proxy_pass $sni_upstream;
+        proxy_connect_timeout 5s;
+        proxy_timeout 1h;
+    }
+}

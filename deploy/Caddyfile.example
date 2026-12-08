@@ -1,0 +1,30 @@
+# Caddy v2 自动 HTTPS 反代示例（适用于独立 80/443 或搭配 443 SNI 分流）
+# 如果独立占用 443，将 https_port 改为 443 或删除全局块中的 https_port 即可。
+{
+	http_port 80
+	https_port 2096
+	auto_https disable_redirects
+}
+
+http://send.example.com {
+	redir https://send.example.com{uri} permanent
+}
+
+send.example.com {
+	tls {
+		issuer acme {
+			disable_tlsalpn_challenge
+		}
+	}
+
+	request_body {
+		max_size 25MB
+	}
+
+	reverse_proxy 127.0.0.1:9444 {
+		# 禁用响应缓冲，确保 SSE 实时事件毫秒级送达
+		flush_interval -1
+		# 如果前置 Cloudflare 代理，透传真实访客 IP
+		header_up X-Real-IP {http.request.header.CF-Connecting-IP}
+	}
+}
