@@ -4,7 +4,7 @@
   const ROOM_NAMES_KEY = "roomdrop_room_names";
   const MAX_RECENT = 8;
   const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
-  let maxFileBytes = 100 * 1024 * 1024;
+  let maxFileBytes = 99 * 1000 * 1000;
 
   function makeRandomId(prefix) {
     if (crypto.randomUUID) {
@@ -1130,7 +1130,7 @@
         }
 
         if (file.size > maxFileBytes) {
-          const limitMB = Math.round(maxFileBytes / (1024 * 1024));
+          const limitMB = Math.floor(maxFileBytes / 1000000);
           showToast(`${file.name || "文件"} 超过 ${limitMB}MB 限制`, true);
           continue;
         }

@@ -337,7 +337,7 @@ func (srv *Server) handleAddFiles(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(err, &maxBytesErr) {
-				writeError(w, http.StatusRequestEntityTooLarge, "上传文件超过大小限制（单文件最大 100MB）")
+				writeError(w, http.StatusRequestEntityTooLarge, "上传文件超过大小限制（单文件最大 99MB）")
 				return
 			}
 			log.Printf("[file-upload] room=%s next part failed: %v", roomID, err)
@@ -768,7 +768,7 @@ func main() {
 
 	go func() {
 		log.Printf("RoomDrop listening on %s (data=%s, room_ttl=%ds, file_ttl=%ds, max_file=%dMB)",
-			addr, dataDir, ttlSec, fileTTLSec, maxFile/(1<<20))
+			addr, dataDir, ttlSec, fileTTLSec, maxFile/1000000)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("server failed: %v", err)
 		}

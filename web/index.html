@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
   <meta name="theme-color" content="#ffffff" />
   <title>RoomDrop · 跨网文字图片文件快传</title>
-  <link rel="stylesheet" href="/static/style.css?v=13" />
+  <link rel="stylesheet" href="/static/style.css?v=14" />
 </head>
 <body>
   <!-- Toast -->
@@ -29,7 +29,7 @@
       </div>
 
       <p class="home-desc">
-        输入任意房间号即可进入（不存在则自动新建）。支持跨网发送文字、原图与任意文件（单文件最大 <b>100MB</b>，<b>10 分钟</b>后自动从云端删除；房间 2 小时无活动自动清空）。
+        输入任意房间号即可进入（不存在则自动新建）。支持跨网发送文字、原图与任意文件（单文件最大 <b>99MB</b>，<b>10 分钟</b>后自动从云端删除；房间 2 小时无活动自动清空）。
       </p>
 
       <form id="joinForm" class="join-form">
@@ -125,7 +125,7 @@
       <div id="emptyState" class="empty-state">
         <div class="empty-icon">💬</div>
         <p class="empty-title">房间已就绪</p>
-        <p class="empty-sub">支持发送文字、原图、<b>Ctrl+V / Cmd+V</b> 粘贴截图，以及点击 📎 或拖拽上传任意文件（单文件最大 100MB，10 分钟后自动清理）。</p>
+        <p class="empty-sub">支持发送文字、原图、<b>Ctrl+V / Cmd+V</b> 粘贴截图，以及点击 📎 或拖拽上传任意文件（单文件最大 99MB，10 分钟后自动清理）。</p>
       </div>
       <div id="messageList" class="message-list"></div>
     </div>
@@ -153,7 +153,7 @@
           <polyline points="21 15 16 10 5 21"/>
         </svg>
       </label>
-      <label for="fileInput" id="pickFileBtn" class="composer-icon-btn" title="上传文件（任意格式，单文件最大 100MB，10 分钟后自动删除）" aria-label="上传文件">
+      <label for="fileInput" id="pickFileBtn" class="composer-icon-btn" title="上传文件（任意格式，单文件最大 99MB，10 分钟后自动删除）" aria-label="上传文件">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
         </svg>
@@ -170,7 +170,7 @@
     <div id="dropOverlay" class="drop-overlay hidden">
       <div class="drop-box">
         <div class="drop-icon">📎</div>
-        <p id="dropOverlayText">松开即可上传图片或文件到当前房间（单文件最大 100MB，10 分钟有效）</p>
+        <p id="dropOverlayText">松开即可上传图片或文件到当前房间（单文件最大 99MB，10 分钟有效）</p>
       </div>
     </div>
   </section>
@@ -255,6 +255,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=13"></script>
+  <script src="/static/app.js?v=14"></script>
 </body>
 </html>

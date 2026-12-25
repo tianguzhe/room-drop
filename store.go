@@ -23,12 +23,12 @@ import (
 const (
 	defaultRoomTTL         = 2 * time.Hour
 	defaultFileTTL         = 10 * time.Minute
-	defaultMaxImageBytes   = 20 << 20  // 20 MiB per image
-	defaultMaxFileBytes    = 100 << 20 // 100 MiB per file
-	defaultMaxTotalBytes   = 2 << 30   // 2 GiB total disk quota
-	defaultMaxTextRunes    = 50000     // 50k characters per text message
-	defaultMaxRoomMessages = 500       // max messages kept per room
-	maxRoomIDRunes         = 32        // max room ID length in runes
+	defaultMaxImageBytes   = 20 << 20         // 20 MiB per image
+	defaultMaxFileBytes    = 99 * 1000 * 1000 // 99 MB per file (fits under CF 100MB proxy cap)
+	defaultMaxTotalBytes   = 2 << 30          // 2 GiB total disk quota
+	defaultMaxTextRunes    = 50000            // 50k characters per text message
+	defaultMaxRoomMessages = 500              // max messages kept per room
+	maxRoomIDRunes         = 32               // max room ID length in runes
 )
 
 var (
@@ -38,7 +38,7 @@ var (
 	errInvalidImage    = errors.New("仅支持 JPG、PNG、GIF、WebP、BMP、AVIF、HEIC 图片格式")
 	errImageTooLarge   = errors.New("单张图片大小不能超过 20MB")
 	errEmptyFile       = errors.New("上传文件内容不能为空")
-	errFileTooLarge    = errors.New("单个文件大小不能超过 100MB")
+	errFileTooLarge    = errors.New("单个文件大小不能超过 99MB")
 	errFileExpired     = errors.New("文件已过期并已从云端自动删除")
 	errMessageNotFound = errors.New("消息不存在或已过期")
 )
