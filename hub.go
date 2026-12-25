@@ -166,28 +166,3 @@ func (h *Hub) Broadcast(roomKey string, event string, payload any) {
 	}
 	h.mu.RUnlock()
 }
-
-func (h *Hub) SendToPeer(roomKey, targetPeerID, event string, payload any) bool {
-	if targetPeerID == "" {
-		return false
-	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return false
-	}
-	ev := sseEvent{Event: event, Data: raw}
-
-	sent := false
-	h.mu.RLock()
-	for c := range h.rooms[roomKey] {
-		if c.peerID == targetPeerID {
-			select {
-			case c.ch <- ev:
-				sent = true
-			default:
-			}
-		}
-	}
-	h.mu.RUnlock()
-	return sent
-}

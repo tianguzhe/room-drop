@@ -22,11 +22,13 @@ import (
 
 const (
 	defaultRoomTTL         = 2 * time.Hour
-	defaultMaxImageBytes   = 20 << 20 // 20 MiB per image
-	defaultMaxTotalBytes   = 2 << 30  // 2 GiB total disk quota
-	defaultMaxTextRunes    = 50000    // 50k characters per text message
-	defaultMaxRoomMessages = 500      // max messages kept per room
-	maxRoomIDRunes         = 32       // max room ID length in runes
+	defaultFileTTL         = 10 * time.Minute
+	defaultMaxImageBytes   = 20 << 20  // 20 MiB per image
+	defaultMaxFileBytes    = 100 << 20 // 100 MiB per file
+	defaultMaxTotalBytes   = 2 << 30   // 2 GiB total disk quota
+	defaultMaxTextRunes    = 50000     // 50k characters per text message
+	defaultMaxRoomMessages = 500       // max messages kept per room
+	maxRoomIDRunes         = 32        // max room ID length in runes
 )
 
 var (
@@ -35,23 +37,28 @@ var (
 	errTextTooLong     = errors.New("文字内容过长（最多 50000 字）")
 	errInvalidImage    = errors.New("仅支持 JPG、PNG、GIF、WebP、BMP、AVIF、HEIC 图片格式")
 	errImageTooLarge   = errors.New("单张图片大小不能超过 20MB")
+	errEmptyFile       = errors.New("上传文件内容不能为空")
+	errFileTooLarge    = errors.New("单个文件大小不能超过 100MB")
+	errFileExpired     = errors.New("文件已过期并已从云端自动删除")
 	errMessageNotFound = errors.New("消息不存在或已过期")
 )
 
 type Message struct {
-	ID          string `json:"id"`
-	RoomID      string `json:"roomId"`
-	Type        string `json:"type"` // "text" or "image"
-	Text        string `json:"text,omitempty"`
-	ClientID    string `json:"clientId"`
-	SenderName  string `json:"senderName,omitempty"`
-	FileName    string `json:"fileName,omitempty"`
-	StoredFile  string `json:"storedFile,omitempty"`
-	MimeType    string `json:"mimeType,omitempty"`
-	Size        int64  `json:"size,omitempty"`
-	ImageURL    string `json:"imageUrl,omitempty"`
-	DownloadURL string `json:"downloadUrl,omitempty"`
-	CreatedAt   int64  `json:"createdAt"` // unix ms
+	ID            string `json:"id"`
+	RoomID        string `json:"roomId"`
+	Type          string `json:"type"` // "text", "image", or "file"
+	Text          string `json:"text,omitempty"`
+	ClientID      string `json:"clientId"`
+	SenderName    string `json:"senderName,omitempty"`
+	FileName      string `json:"fileName,omitempty"`
+	StoredFile    string `json:"storedFile,omitempty"`
+	MimeType      string `json:"mimeType,omitempty"`
+	Size          int64  `json:"size,omitempty"`
+	ImageURL      string `json:"imageUrl,omitempty"`
+	DownloadURL   string `json:"downloadUrl,omitempty"`
+	FileExpiresAt int64  `json:"fileExpiresAt,omitempty"` // unix ms, for type=="file"
+	Expired       bool   `json:"expired,omitempty"`       // true once cloud file is deleted
+	CreatedAt     int64  `json:"createdAt"`               // unix ms
 }
 
 type roomRecord struct {
@@ -64,33 +71,37 @@ type roomRecord struct {
 }
 
 type RoomSnapshot struct {
-	RoomID      string     `json:"roomId"`
-	Messages    []Message  `json:"messages"`
-	SyncHistory bool       `json:"syncHistory"`
-	Online      int        `json:"online"`
-	Peers       []string   `json:"peers,omitempty"`
-	PeerInfos   []PeerInfo `json:"peerInfos,omitempty"`
-	LastActive  int64      `json:"lastActive"`
-	ExpiresAt   int64      `json:"expiresAt"`
-	TTLSeconds  int64      `json:"ttlSeconds"`
-	ServerTime  int64      `json:"serverTime"`
+	RoomID         string     `json:"roomId"`
+	Messages       []Message  `json:"messages"`
+	SyncHistory    bool       `json:"syncHistory"`
+	Online         int        `json:"online"`
+	Peers          []string   `json:"peers,omitempty"`
+	PeerInfos      []PeerInfo `json:"peerInfos,omitempty"`
+	LastActive     int64      `json:"lastActive"`
+	ExpiresAt      int64      `json:"expiresAt"`
+	TTLSeconds     int64      `json:"ttlSeconds"`
+	FileTTLSeconds int64      `json:"fileTtlSeconds"`
+	MaxFileBytes   int64      `json:"maxFileBytes"`
+	ServerTime     int64      `json:"serverTime"`
 }
 
 type StoreConfig struct {
 	DataDir       string
 	RoomTTL       time.Duration
+	FileTTL       time.Duration
 	MaxImageBytes int64
+	MaxFileBytes  int64
 	MaxTotalBytes int64
 }
 
 type Store struct {
-	mu            sync.RWMutex
-	cfg           StoreConfig
-	roomsDir      string
-	rooms         map[string]*roomRecord
-	totalImgBytes int64
-	hub           *Hub
-	bark          *BarkNotifier
+	mu             sync.RWMutex
+	cfg            StoreConfig
+	roomsDir       string
+	rooms          map[string]*roomRecord
+	totalDiskBytes int64
+	hub            *Hub
+	bark           *BarkNotifier
 }
 
 func NewStore(cfg StoreConfig, hub *Hub) (*Store, error) {
@@ -100,8 +111,14 @@ func NewStore(cfg StoreConfig, hub *Hub) (*Store, error) {
 	if cfg.RoomTTL <= 0 {
 		cfg.RoomTTL = defaultRoomTTL
 	}
+	if cfg.FileTTL <= 0 {
+		cfg.FileTTL = defaultFileTTL
+	}
 	if cfg.MaxImageBytes <= 0 {
 		cfg.MaxImageBytes = defaultMaxImageBytes
+	}
+	if cfg.MaxFileBytes <= 0 {
+		cfg.MaxFileBytes = defaultMaxFileBytes
 	}
 	if cfg.MaxTotalBytes <= 0 {
 		cfg.MaxTotalBytes = defaultMaxTotalBytes
@@ -204,37 +221,80 @@ func (s *Store) loadFromDisk() error {
 			_ = os.RemoveAll(dirPath)
 			continue
 		}
-		// Rebuild URLs and recalculate total image size
+		// Rebuild URLs, expire overdue files, and recalculate total disk usage
 		validMsgs := make([]Message, 0, len(rec.Messages))
+		dirty := false
 		for _, m := range rec.Messages {
-			if m.Type == "image" {
+			switch m.Type {
+			case "image":
 				if m.StoredFile == "" {
+					dirty = true
 					continue
 				}
 				fpath := filepath.Join(dirPath, m.StoredFile)
 				fi, err := os.Stat(fpath)
 				if err != nil || fi.IsDir() {
+					dirty = true
 					continue
 				}
 				m.Size = fi.Size()
-				s.totalImgBytes += m.Size
-				s.populateImageURLs(&m)
+				s.totalDiskBytes += m.Size
+				s.populateMediaURLs(&m)
+			case "file":
+				if m.Expired {
+					m.StoredFile = ""
+					m.DownloadURL = ""
+				} else if m.FileExpiresAt > 0 && now >= m.FileExpiresAt {
+					if m.StoredFile != "" {
+						_ = os.Remove(filepath.Join(dirPath, m.StoredFile))
+					}
+					m.Expired = true
+					m.StoredFile = ""
+					m.DownloadURL = ""
+					dirty = true
+				} else if m.StoredFile == "" {
+					m.Expired = true
+					m.DownloadURL = ""
+					dirty = true
+				} else {
+					fpath := filepath.Join(dirPath, m.StoredFile)
+					fi, err := os.Stat(fpath)
+					if err != nil || fi.IsDir() {
+						m.Expired = true
+						m.StoredFile = ""
+						m.DownloadURL = ""
+						dirty = true
+					} else {
+						m.Size = fi.Size()
+						s.totalDiskBytes += m.Size
+						s.populateMediaURLs(&m)
+					}
+				}
 			}
 			validMsgs = append(validMsgs, m)
 		}
 		rec.Messages = validMsgs
 		s.rooms[rec.RoomKey] = &rec
+		if dirty {
+			_ = s.persistRoomLocked(&rec)
+		}
 	}
 	return nil
 }
 
-func (s *Store) populateImageURLs(m *Message) {
-	if m.Type != "image" {
-		return
-	}
+func (s *Store) populateMediaURLs(m *Message) {
 	escapedRoom := url.PathEscape(m.RoomID)
-	m.ImageURL = fmt.Sprintf("/api/rooms/%s/files/%s", escapedRoom, m.ID)
-	m.DownloadURL = fmt.Sprintf("/api/rooms/%s/files/%s?download=1", escapedRoom, m.ID)
+	switch m.Type {
+	case "image":
+		m.ImageURL = fmt.Sprintf("/api/rooms/%s/files/%s", escapedRoom, m.ID)
+		m.DownloadURL = fmt.Sprintf("/api/rooms/%s/files/%s?download=1", escapedRoom, m.ID)
+	case "file":
+		if m.Expired {
+			m.DownloadURL = ""
+		} else {
+			m.DownloadURL = fmt.Sprintf("/api/rooms/%s/files/%s?download=1", escapedRoom, m.ID)
+		}
+	}
 }
 
 func (s *Store) persistRoomLocked(rec *roomRecord) error {
@@ -279,15 +339,27 @@ func (s *Store) GetSnapshot(roomID string) (RoomSnapshot, error) {
 
 	if !ok {
 		return RoomSnapshot{
-			RoomID:      roomID,
-			Messages:    []Message{},
-			SyncHistory: false,
-			Online:      online,
-			LastActive:  0,
-			ExpiresAt:   0,
-			TTLSeconds:  int64(s.cfg.RoomTTL.Seconds()),
-			ServerTime:  now,
+			RoomID:         roomID,
+			Messages:       []Message{},
+			SyncHistory:    false,
+			Online:         online,
+			LastActive:     0,
+			ExpiresAt:      0,
+			TTLSeconds:     int64(s.cfg.RoomTTL.Seconds()),
+			FileTTLSeconds: int64(s.cfg.FileTTL.Seconds()),
+			MaxFileBytes:   s.cfg.MaxFileBytes,
+			ServerTime:     now,
 		}, nil
+	}
+
+	// Lazily expire any overdue files in this room before returning snapshot
+	if expiredIDs := s.expireRoomFilesLocked(rec, now); len(expiredIDs) > 0 {
+		_ = s.persistRoomLocked(rec)
+		if s.hub != nil {
+			s.hub.Broadcast(key, "file_expired", map[string]any{
+				"ids": expiredIDs,
+			})
+		}
 	}
 
 	msgs := []Message{}
@@ -305,14 +377,16 @@ func (s *Store) GetSnapshot(roomID string) (RoomSnapshot, error) {
 	}
 
 	return RoomSnapshot{
-		RoomID:      rec.RoomID,
-		Messages:    msgs,
-		SyncHistory: rec.SyncHistory,
-		Online:      online,
-		LastActive:  rec.LastActive,
-		ExpiresAt:   expiresAt,
-		TTLSeconds:  int64(s.cfg.RoomTTL.Seconds()),
-		ServerTime:  now,
+		RoomID:         rec.RoomID,
+		Messages:       msgs,
+		SyncHistory:    rec.SyncHistory,
+		Online:         online,
+		LastActive:     rec.LastActive,
+		ExpiresAt:      expiresAt,
+		TTLSeconds:     int64(s.cfg.RoomTTL.Seconds()),
+		FileTTLSeconds: int64(s.cfg.FileTTL.Seconds()),
+		MaxFileBytes:   s.cfg.MaxFileBytes,
+		ServerTime:     now,
 	}, nil
 }
 
@@ -410,7 +484,7 @@ func (s *Store) AddImage(roomID, clientID, senderName, origName string, r io.Rea
 		return Message{}, 0, errInvalidImage
 	}
 
-	safeName := sanitizeFileName(origName, ext)
+	safeName := sanitizeImageFileName(origName, ext)
 	key := roomKeyFor(roomID)
 	msgID := newID()
 	storedFile := msgID + ext
@@ -483,10 +557,10 @@ func (s *Store) AddImage(roomID, clientID, senderName, origName string, r io.Rea
 		Size:       totalSize,
 		CreatedAt:  now,
 	}
-	s.populateImageURLs(&msg)
+	s.populateMediaURLs(&msg)
 	rec.Messages = append(rec.Messages, msg)
 	rec.LastActive = now
-	s.totalImgBytes += msg.Size
+	s.totalDiskBytes += msg.Size
 	s.trimRoomMessagesLocked(rec)
 	if err := s.persistRoomLocked(rec); err != nil {
 		return Message{}, 0, err
@@ -505,28 +579,152 @@ func (s *Store) AddImage(roomID, clientID, senderName, origName string, r io.Rea
 	return publicMsg, expiresAt, nil
 }
 
-func (s *Store) GetImageFile(roomID, msgID string) (filePath, fileName, mimeType string, err error) {
+func (s *Store) AddFile(roomID, clientID, senderName, origName string, r io.Reader) (Message, int64, error) {
+	roomID, err := normalizeRoomID(roomID)
+	if err != nil {
+		return Message{}, 0, err
+	}
+
+	safeName := sanitizeGeneralFileName(origName)
+	key := roomKeyFor(roomID)
+	msgID := newID()
+	storedFile := msgID + ".bin"
+
+	// Stream directly to a temporary file inside roomsDir (keeps RAM usage minimal)
+	tmpFile, err := os.CreateTemp(s.roomsDir, ".upload-*")
+	if err != nil {
+		return Message{}, 0, err
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	totalSize, err := io.Copy(tmpFile, io.LimitReader(r, s.cfg.MaxFileBytes+1))
+	if closeErr := tmpFile.Close(); err == nil && closeErr != nil {
+		err = closeErr
+	}
+	if err != nil {
+		return Message{}, 0, err
+	}
+	if totalSize == 0 {
+		return Message{}, 0, errEmptyFile
+	}
+	if totalSize > s.cfg.MaxFileBytes {
+		return Message{}, 0, errFileTooLarge
+	}
+
+	now := time.Now().UnixMilli()
+	ttlMs := s.cfg.RoomTTL.Milliseconds()
+	fileExpiresAt := now + s.cfg.FileTTL.Milliseconds()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Evict oldest rooms if disk quota would be exceeded
+	s.evictForQuotaLocked(totalSize, key)
+
+	rec := s.getOrCreateRoomLocked(roomID, key, now)
+	dirPath := filepath.Join(s.roomsDir, key)
+	if err := os.MkdirAll(dirPath, 0o755); err != nil {
+		return Message{}, 0, err
+	}
+	filePath := filepath.Join(dirPath, storedFile)
+	if err := os.Rename(tmpPath, filePath); err != nil {
+		return Message{}, 0, err
+	}
+	cleanupTmp = false
+	_ = os.Chmod(filePath, 0o644)
+
+	msg := Message{
+		ID:            msgID,
+		RoomID:        roomID,
+		Type:          "file",
+		ClientID:      sanitizeClientID(clientID),
+		SenderName:    sanitizeOptionalName(senderName),
+		FileName:      safeName,
+		StoredFile:    storedFile,
+		MimeType:      "application/octet-stream",
+		Size:          totalSize,
+		FileExpiresAt: fileExpiresAt,
+		Expired:       false,
+		CreatedAt:     now,
+	}
+	s.populateMediaURLs(&msg)
+	rec.Messages = append(rec.Messages, msg)
+	rec.LastActive = now
+	s.totalDiskBytes += msg.Size
+	s.trimRoomMessagesLocked(rec)
+	if err := s.persistRoomLocked(rec); err != nil {
+		return Message{}, 0, err
+	}
+
+	publicMsg := msg
+	publicMsg.StoredFile = ""
+	expiresAt := rec.LastActive + ttlMs
+
+	if s.hub != nil {
+		s.hub.Broadcast(key, "message", map[string]any{
+			"message":   publicMsg,
+			"expiresAt": expiresAt,
+		})
+	}
+	return publicMsg, expiresAt, nil
+}
+
+func (s *Store) GetStoredFile(roomID, msgID string) (filePath, fileName, mimeType, msgType string, err error) {
 	roomID, err = normalizeRoomID(roomID)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", "", err
 	}
 	key := roomKeyFor(roomID)
 	now := time.Now().UnixMilli()
 	ttlMs := s.cfg.RoomTTL.Milliseconds()
 
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	rec, ok := s.rooms[key]
 	if !ok || now-rec.LastActive >= ttlMs {
-		return "", "", "", errMessageNotFound
+		return "", "", "", "", errMessageNotFound
 	}
-	for _, m := range rec.Messages {
-		if m.ID == msgID && m.Type == "image" && m.StoredFile != "" {
-			return filepath.Join(s.roomsDir, key, m.StoredFile), m.FileName, m.MimeType, nil
+	for i := range rec.Messages {
+		m := &rec.Messages[i]
+		if m.ID != msgID {
+			continue
+		}
+		if m.Type == "image" && m.StoredFile != "" {
+			return filepath.Join(s.roomsDir, key, m.StoredFile), m.FileName, m.MimeType, m.Type, nil
+		}
+		if m.Type == "file" {
+			if m.Expired || (m.FileExpiresAt > 0 && now >= m.FileExpiresAt) || m.StoredFile == "" {
+				if !m.Expired || m.StoredFile != "" {
+					if m.StoredFile != "" {
+						_ = os.Remove(filepath.Join(s.roomsDir, key, m.StoredFile))
+						s.totalDiskBytes -= m.Size
+						if s.totalDiskBytes < 0 {
+							s.totalDiskBytes = 0
+						}
+					}
+					m.Expired = true
+					m.StoredFile = ""
+					m.DownloadURL = ""
+					_ = s.persistRoomLocked(rec)
+					if s.hub != nil {
+						s.hub.Broadcast(key, "file_expired", map[string]any{
+							"ids": []string{m.ID},
+						})
+					}
+				}
+				return "", "", "", "", errFileExpired
+			}
+			return filepath.Join(s.roomsDir, key, m.StoredFile), m.FileName, m.MimeType, m.Type, nil
 		}
 	}
-	return "", "", "", errMessageNotFound
+	return "", "", "", "", errMessageNotFound
 }
 
 func (s *Store) DeleteMessage(roomID, msgID string) error {
@@ -555,11 +753,11 @@ func (s *Store) DeleteMessage(roomID, msgID string) error {
 	}
 
 	removed := rec.Messages[idx]
-	if removed.Type == "image" && removed.StoredFile != "" {
+	if (removed.Type == "image" || removed.Type == "file") && removed.StoredFile != "" {
 		_ = os.Remove(filepath.Join(s.roomsDir, key, removed.StoredFile))
-		s.totalImgBytes -= removed.Size
-		if s.totalImgBytes < 0 {
-			s.totalImgBytes = 0
+		s.totalDiskBytes -= removed.Size
+		if s.totalDiskBytes < 0 {
+			s.totalDiskBytes = 0
 		}
 	}
 	rec.Messages = append(rec.Messages[:idx], rec.Messages[idx+1:]...)
@@ -587,14 +785,18 @@ func (s *Store) ClearRoom(roomID string) error {
 
 	s.mu.Lock()
 	rec, existed := s.rooms[key]
-	var msgCount, imgCount int
-	var imgBytes int64
+	var msgCount, imgCount, fileCount int
+	var diskBytes int64
 	if existed {
 		msgCount = len(rec.Messages)
 		for _, m := range rec.Messages {
+			if m.StoredFile != "" {
+				diskBytes += m.Size
+			}
 			if m.Type == "image" {
 				imgCount++
-				imgBytes += m.Size
+			} else if m.Type == "file" {
+				fileCount++
 			}
 		}
 	}
@@ -608,10 +810,63 @@ func (s *Store) ClearRoom(roomID string) error {
 		})
 	}
 	if existed && bark != nil {
-		body := fmt.Sprintf("房间：%s\n已清理：%d 条消息（含 %d 张图片，%s）", roomID, msgCount, imgCount, formatBytesHuman(imgBytes))
+		body := fmt.Sprintf("房间：%s\n已清理：%d 条消息（含 %d 张图片、%d 个文件，%s）", roomID, msgCount, imgCount, fileCount, formatBytesHuman(diskBytes))
 		bark.Notify("clear", "RoomDrop · 房间已清空", body, roomID)
 	}
 	return nil
+}
+
+func (s *Store) expireRoomFilesLocked(rec *roomRecord, now int64) []string {
+	var expiredIDs []string
+	for i := range rec.Messages {
+		m := &rec.Messages[i]
+		if m.Type != "file" || m.Expired {
+			continue
+		}
+		if m.FileExpiresAt > 0 && now >= m.FileExpiresAt {
+			if m.StoredFile != "" {
+				_ = os.Remove(filepath.Join(s.roomsDir, rec.RoomKey, m.StoredFile))
+				s.totalDiskBytes -= m.Size
+				if s.totalDiskBytes < 0 {
+					s.totalDiskBytes = 0
+				}
+			}
+			m.Expired = true
+			m.StoredFile = ""
+			m.DownloadURL = ""
+			expiredIDs = append(expiredIDs, m.ID)
+		}
+	}
+	return expiredIDs
+}
+
+func (s *Store) CleanupExpiredFiles() int {
+	now := time.Now().UnixMilli()
+	type notifyItem struct {
+		key string
+		ids []string
+	}
+	var notifications []notifyItem
+	totalExpired := 0
+
+	s.mu.Lock()
+	for key, rec := range s.rooms {
+		if ids := s.expireRoomFilesLocked(rec, now); len(ids) > 0 {
+			_ = s.persistRoomLocked(rec)
+			totalExpired += len(ids)
+			notifications = append(notifications, notifyItem{key: key, ids: ids})
+		}
+	}
+	s.mu.Unlock()
+
+	if s.hub != nil {
+		for _, n := range notifications {
+			s.hub.Broadcast(n.key, "file_expired", map[string]any{
+				"ids": n.ids,
+			})
+		}
+	}
+	return totalExpired
 }
 
 func (s *Store) CleanupExpired() int {
@@ -619,10 +874,11 @@ func (s *Store) CleanupExpired() int {
 	ttlMs := s.cfg.RoomTTL.Milliseconds()
 
 	type expiredSummary struct {
-		roomID   string
-		msgCount int
-		imgCount int
-		imgBytes int64
+		roomID    string
+		msgCount  int
+		imgCount  int
+		fileCount int
+		diskBytes int64
 	}
 	var expired []expiredSummary
 
@@ -631,9 +887,13 @@ func (s *Store) CleanupExpired() int {
 		if now-rec.LastActive >= ttlMs {
 			sum := expiredSummary{roomID: rec.RoomID, msgCount: len(rec.Messages)}
 			for _, m := range rec.Messages {
+				if m.StoredFile != "" {
+					sum.diskBytes += m.Size
+				}
 				if m.Type == "image" {
 					sum.imgCount++
-					sum.imgBytes += m.Size
+				} else if m.Type == "file" {
+					sum.fileCount++
 				}
 			}
 			expired = append(expired, sum)
@@ -645,8 +905,8 @@ func (s *Store) CleanupExpired() int {
 
 	if bark != nil {
 		for _, e := range expired {
-			body := fmt.Sprintf("房间：%s\n超过 2 小时无活动已自动销毁\n清理：%d 条消息（含 %d 张图片，%s）",
-				e.roomID, e.msgCount, e.imgCount, formatBytesHuman(e.imgBytes))
+			body := fmt.Sprintf("房间：%s\n超过 2 小时无活动已自动销毁\n清理：%d 条消息（含 %d 张图片、%d 个文件，%s）",
+				e.roomID, e.msgCount, e.imgCount, e.fileCount, formatBytesHuman(e.diskBytes))
 			bark.Notify("expire", "RoomDrop · 房间到期销毁", body, e.roomID)
 		}
 	}
@@ -675,11 +935,11 @@ func (s *Store) trimRoomMessagesLocked(rec *roomRecord) {
 	excess := len(rec.Messages) - defaultMaxRoomMessages
 	for i := 0; i < excess; i++ {
 		old := rec.Messages[i]
-		if old.Type == "image" && old.StoredFile != "" {
+		if (old.Type == "image" || old.Type == "file") && old.StoredFile != "" {
 			_ = os.Remove(filepath.Join(s.roomsDir, rec.RoomKey, old.StoredFile))
-			s.totalImgBytes -= old.Size
-			if s.totalImgBytes < 0 {
-				s.totalImgBytes = 0
+			s.totalDiskBytes -= old.Size
+			if s.totalDiskBytes < 0 {
+				s.totalDiskBytes = 0
 			}
 		}
 	}
@@ -690,12 +950,12 @@ func (s *Store) deleteRoomLocked(key string, broadcastExpired bool) {
 	rec, ok := s.rooms[key]
 	if ok {
 		for _, m := range rec.Messages {
-			if m.Type == "image" {
-				s.totalImgBytes -= m.Size
+			if (m.Type == "image" || m.Type == "file") && m.StoredFile != "" {
+				s.totalDiskBytes -= m.Size
 			}
 		}
-		if s.totalImgBytes < 0 {
-			s.totalImgBytes = 0
+		if s.totalDiskBytes < 0 {
+			s.totalDiskBytes = 0
 		}
 		delete(s.rooms, key)
 	}
@@ -708,7 +968,7 @@ func (s *Store) deleteRoomLocked(key string, broadcastExpired bool) {
 }
 
 func (s *Store) evictForQuotaLocked(incoming int64, keepKey string) {
-	if s.totalImgBytes+incoming <= s.cfg.MaxTotalBytes {
+	if s.totalDiskBytes+incoming <= s.cfg.MaxTotalBytes {
 		return
 	}
 	candidates := make([]*roomRecord, 0, len(s.rooms))
@@ -722,12 +982,12 @@ func (s *Store) evictForQuotaLocked(incoming int64, keepKey string) {
 		return candidates[i].LastActive < candidates[j].LastActive
 	})
 	for _, c := range candidates {
-		if s.totalImgBytes+incoming <= s.cfg.MaxTotalBytes {
+		if s.totalDiskBytes+incoming <= s.cfg.MaxTotalBytes {
 			break
 		}
 		var freed int64
 		for _, m := range c.Messages {
-			if m.Type == "image" {
+			if (m.Type == "image" || m.Type == "file") && m.StoredFile != "" {
 				freed += m.Size
 			}
 		}
@@ -776,7 +1036,7 @@ func detectAllowedImage(data []byte) (mimeType, ext string, ok bool) {
 	return "", "", false
 }
 
-func sanitizeFileName(raw, fallbackExt string) string {
+func sanitizeImageFileName(raw, fallbackExt string) string {
 	base := filepath.Base(strings.TrimSpace(raw))
 	if base == "" || base == "." || base == "/" {
 		return "image-" + time.Now().Format("150405") + fallbackExt
@@ -801,6 +1061,32 @@ func sanitizeFileName(raw, fallbackExt string) string {
 	}
 	if !allowedExts[curExt] {
 		name += fallbackExt
+	}
+	return name
+}
+
+func sanitizeGeneralFileName(raw string) string {
+	cleaned := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	base := filepath.Base(cleaned)
+	if base == "" || base == "." || base == "/" || base == ".." {
+		return "file-" + time.Now().Format("150405")
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range base {
+		if r == '"' || r == '\\' || r == '/' || r == ';' || r < 32 || r == 127 {
+			b.WriteRune('_')
+		} else {
+			b.WriteRune(r)
+		}
+		count++
+		if count >= 160 {
+			break
+		}
+	}
+	name := strings.TrimSpace(b.String())
+	if name == "" || name == "." || name == ".." {
+		return "file-" + time.Now().Format("150405")
 	}
 	return name
 }

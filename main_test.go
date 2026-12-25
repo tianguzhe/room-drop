@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -322,19 +323,49 @@ func TestExpirationAndPersistence(t *testing.T) {
 	}
 }
 
-func TestWebRTCSignalingDelivery(t *testing.T) {
-	h, _ := newTestHandler(t, 2*time.Hour, 20<<20, 2<<30)
+func TestRelayFileUploadAndExpiration(t *testing.T) {
+	dir := t.TempDir()
+	hub := NewHub()
+	store, err := NewStore(StoreConfig{
+		DataDir:       dir,
+		RoomTTL:       2 * time.Hour,
+		FileTTL:       150 * time.Millisecond,
+		MaxImageBytes: 20 << 20,
+		MaxFileBytes:  4096,
+		MaxTotalBytes: 2 << 30,
+	}, hub)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	srv, err := NewServer(store, hub)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	h := srv.Handler()
+
+	// Ensure removed WebRTC signal endpoint is no longer active
+	sigReq := httptest.NewRequest(http.MethodPost, "/api/rooms/froom/signal", strings.NewReader(`{}`))
+	sigRec := httptest.NewRecorder()
+	h.ServeHTTP(sigRec, sigReq)
+	if sigRec.Code != http.StatusNotFound && sigRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("removed /signal endpoint status = %d, want 404/405", sigRec.Code)
+	}
+
+	// Enable history sync so snapshots include the file messages
+	if _, err := store.SetSyncHistory("froom", true); err != nil {
+		t.Fatalf("SetSyncHistory: %v", err)
+	}
+
+	// Subscribe to SSE to verify file_expired broadcast
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
 	pr, pw := io.Pipe()
 	prw := &pipeResponseWriter{header: make(http.Header), pw: pw}
-	sseReq := httptest.NewRequest(http.MethodGet, "/api/rooms/p2proom/events?peerId=peer-b", nil).WithContext(ctx)
+	sseReq := httptest.NewRequest(http.MethodGet, "/api/rooms/froom/events?peerId=p1", nil).WithContext(ctx)
 	go func() {
 		h.ServeHTTP(prw, sseReq)
 		_ = pw.Close()
 	}()
-
 	reader := bufio.NewReader(pr)
 	for i := 0; i < 10; i++ {
 		line, err := reader.ReadString('\n')
@@ -346,31 +377,138 @@ func TestWebRTCSignalingDelivery(t *testing.T) {
 		}
 	}
 
-	// Send an offer from peer-a to peer-b
-	sigBody := `{"from":"peer-a","to":"peer-b","type":"offer","data":{"type":"offer","sdp":"v=0"}}`
-	sigReq := httptest.NewRequest(http.MethodPost, "/api/rooms/p2proom/signal", strings.NewReader(sigBody))
-	sigReq.Header.Set("Content-Type", "application/json")
-	sigRec := httptest.NewRecorder()
-	h.ServeHTTP(sigRec, sigReq)
-	if sigRec.Code != http.StatusOK {
-		t.Fatalf("signal status = %d: %s", sigRec.Code, sigRec.Body.String())
+	// 1. Upload a regular file (including HTML to verify attachment + sandbox XSS protection)
+	payload := []byte("<html><body>hello relay file</body></html>")
+	var mp bytes.Buffer
+	mw := multipart.NewWriter(&mp)
+	_ = mw.WriteField("clientId", "c-1")
+	_ = mw.WriteField("senderName", "Mac")
+	fw, _ := mw.CreateFormFile("file", "report.html")
+	_, _ = fw.Write(payload)
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/rooms/froom/files", &mp)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("post file status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var upRes struct {
+		Messages []Message `json:"messages"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&upRes); err != nil {
+		t.Fatalf("decode upload response: %v", err)
+	}
+	if len(upRes.Messages) != 1 {
+		t.Fatalf("expected 1 uploaded file, got %d", len(upRes.Messages))
+	}
+	fmsg := upRes.Messages[0]
+	if fmsg.Type != "file" || fmsg.FileName != "report.html" || fmsg.Expired || fmsg.FileExpiresAt <= fmsg.CreatedAt || fmsg.DownloadURL == "" {
+		t.Fatalf("unexpected file message: %+v", fmsg)
 	}
 
-	gotSignal := false
-	for i := 0; i < 20; i++ {
+	// Verify file exists on disk
+	storedPath := filepath.Join(store.roomsDir, roomKeyFor("froom"), fmsg.ID+".bin")
+	if _, err := os.Stat(storedPath); err != nil {
+		t.Fatalf("expected stored file on disk at %s: %v", storedPath, err)
+	}
+
+	// 2. Download before expiry -> 200 + forced attachment + sandbox CSP + no-store
+	dlReq := httptest.NewRequest(http.MethodGet, fmsg.DownloadURL, nil)
+	dlRec := httptest.NewRecorder()
+	h.ServeHTTP(dlRec, dlReq)
+	if dlRec.Code != http.StatusOK {
+		t.Fatalf("download file status = %d: %s", dlRec.Code, dlRec.Body.String())
+	}
+	if !bytes.Equal(dlRec.Body.Bytes(), payload) {
+		t.Fatalf("downloaded bytes mismatch")
+	}
+	if ct := dlRec.Header().Get("Content-Type"); ct != "application/octet-stream" {
+		t.Fatalf("Content-Type = %q, want application/octet-stream", ct)
+	}
+	if cd := dlRec.Header().Get("Content-Disposition"); !strings.Contains(cd, "attachment") {
+		t.Fatalf("Content-Disposition = %q, want attachment", cd)
+	}
+	if csp := dlRec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox") {
+		t.Fatalf("Content-Security-Policy = %q, want sandbox", csp)
+	}
+
+	// 3. Reject oversized file (> 4096 bytes) and ensure no temp file leaks
+	var bigMP bytes.Buffer
+	bmw := multipart.NewWriter(&bigMP)
+	bfw, _ := bmw.CreateFormFile("file", "huge.bin")
+	_, _ = bfw.Write(bytes.Repeat([]byte("A"), 5000))
+	_ = bmw.Close()
+	bigReq := httptest.NewRequest(http.MethodPost, "/api/rooms/froom/files", &bigMP)
+	bigReq.Header.Set("Content-Type", bmw.FormDataContentType())
+	bigRec := httptest.NewRecorder()
+	h.ServeHTTP(bigRec, bigReq)
+	if bigRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized file status = %d, want 413 (%s)", bigRec.Code, bigRec.Body.String())
+	}
+	entries, _ := os.ReadDir(store.roomsDir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".upload-") {
+			t.Fatalf("temp upload file leaked: %s", e.Name())
+		}
+	}
+
+	// 4. Wait past FileTTL -> CleanupExpiredFiles deletes physical file & broadcasts file_expired
+	time.Sleep(200 * time.Millisecond)
+	if n := store.CleanupExpiredFiles(); n != 1 {
+		t.Fatalf("CleanupExpiredFiles = %d, want 1", n)
+	}
+	if _, err := os.Stat(storedPath); !os.IsNotExist(err) {
+		t.Fatalf("expected physical cloud file to be deleted after expiry, stat err=%v", err)
+	}
+
+	// Verify SSE received file_expired for fmsg.ID
+	gotExpiredEvent := false
+	for i := 0; i < 30; i++ {
 		line, err := reader.ReadString('\n')
 		if err != nil {
-			t.Fatalf("read sse signal: %v", err)
+			t.Fatalf("read sse file_expired: %v", err)
 		}
-		if strings.Contains(line, `"from":"peer-a"`) && strings.Contains(line, `"type":"offer"`) {
-			gotSignal = true
+		if strings.Contains(line, fmsg.ID) && strings.Contains(line, `"ids"`) {
+			gotExpiredEvent = true
 			break
 		}
 	}
 	cancel()
 	_ = pr.Close()
-	if !gotSignal {
-		t.Fatalf("did not receive targeted WebRTC signal event")
+	if !gotExpiredEvent {
+		t.Fatalf("did not receive file_expired SSE event for %s", fmsg.ID)
+	}
+
+	// 5. Download after expiry -> 410 Gone
+	dlReq2 := httptest.NewRequest(http.MethodGet, fmsg.DownloadURL, nil)
+	dlRec2 := httptest.NewRecorder()
+	h.ServeHTTP(dlRec2, dlReq2)
+	if dlRec2.Code != http.StatusGone {
+		t.Fatalf("download expired file status = %d, want 410 (%s)", dlRec2.Code, dlRec2.Body.String())
+	}
+
+	// 6. Snapshot and reload from disk preserve message with Expired=true and empty DownloadURL
+	snap, err := store.GetSnapshot("froom")
+	if err != nil || len(snap.Messages) != 1 || !snap.Messages[0].Expired || snap.Messages[0].DownloadURL != "" {
+		t.Fatalf("unexpected snapshot after expiry: %+v err=%v", snap, err)
+	}
+
+	storeReloaded, err := NewStore(StoreConfig{
+		DataDir:       dir,
+		RoomTTL:       2 * time.Hour,
+		FileTTL:       150 * time.Millisecond,
+		MaxImageBytes: 20 << 20,
+		MaxFileBytes:  4096,
+		MaxTotalBytes: 2 << 30,
+	}, NewHub())
+	if err != nil {
+		t.Fatalf("reload store: %v", err)
+	}
+	snap2, err := storeReloaded.GetSnapshot("froom")
+	if err != nil || len(snap2.Messages) != 1 || !snap2.Messages[0].Expired || snap2.Messages[0].DownloadURL != "" {
+		t.Fatalf("unexpected reloaded snapshot after expiry: %+v err=%v", snap2, err)
 	}
 }
 

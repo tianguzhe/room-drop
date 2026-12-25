@@ -4,22 +4,7 @@
   const ROOM_NAMES_KEY = "roomdrop_room_names";
   const MAX_RECENT = 8;
   const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
-  const MAX_P2P_FILE_BYTES = 200 * 1024 * 1024;
-  const MAX_SYNC_SINGLE_BLOB = 30 * 1024 * 1024; // skip auto-syncing >30MB files to late joiners
-  const MAX_SYNC_TOTAL_BYTES = 80 * 1024 * 1024; // cap in-memory P2P sync cache at 80MB
-  const P2P_HANDSHAKE_TIMEOUT_MS = 8000;
-  const P2P_CHUNK_BYTES = 16 * 1024;
-  const P2P_READ_SLICE_BYTES = 1024 * 1024;
-  const P2P_BUFFER_HIGH = 512 * 1024;
-  const P2P_BUFFER_LOW = 256 * 1024;
-
-  const ICE_CONFIG = {
-    iceServers: [
-      { urls: "stun:stun.cloudflare.com:3478" },
-      { urls: "stun:stun.l.google.com:19302" },
-      { urls: "stun:stun.miwifi.com:3478" },
-    ],
-  };
+  let maxFileBytes = 100 * 1024 * 1024;
 
   function makeRandomId(prefix) {
     if (crypto.randomUUID) {
@@ -60,24 +45,18 @@
   const clientId = getClientId();
   const myPeerId = makeRandomId("p-");
   const myDeviceLabel = detectDeviceLabel();
-  const supportsWebRTC = typeof window.RTCPeerConnection === "function";
 
   let currentRoom = "";
   let roomSyncHistory = false;
   let eventSource = null;
   let expiresAt = 0;
+  let serverTimeOffset = 0; // serverTime - Date.now()
   let ttlTimer = null;
   let toastTimer = null;
   let bannerTimer = null;
-  let messagesMap = new Map(); // id -> msg (with msg.via = "p2p" | "relay")
-  let localBlobUrls = new Map(); // id -> objectURL
-  let p2pBlobs = new Map(); // id -> Blob (bounded cache for P2P history sync)
-  let p2pBlobTotalBytes = 0;
-  let requestedSyncIds = new Set(); // avoid pulling the same P2P msg from multiple peers
-  let onlinePeers = [];
+  let messagesMap = new Map(); // id -> msg
   let onlinePeerInfos = [];
-  let peersMap = new Map(); // remotePeerId -> peerState
-  let activeTransfer = null; // { cancelled: bool, abort: fn | null }
+  let activeTransfer = null; // { cancelled: bool, abort: fn | null, cancel: fn }
   let dragCounter = 0;
 
   // Compact crisp inline SVG icons
@@ -103,7 +82,6 @@
   const roomTitleBtn = document.getElementById("roomTitleBtn");
   const roomTitle = document.getElementById("roomTitle");
   const privacyLock = document.getElementById("privacyLock");
-  const modeBadge = document.getElementById("modeBadge");
 
   const roomSettingsModal = document.getElementById("roomSettingsModal");
   const roomSettingsTitle = document.getElementById("roomSettingsTitle");
@@ -131,11 +109,6 @@
   const emptyState = document.getElementById("emptyState");
   const messageList = document.getElementById("messageList");
 
-  const rxBar = document.getElementById("rxBar");
-  const rxBarText = document.getElementById("rxBarText");
-  const rxBarPct = document.getElementById("rxBarPct");
-  const rxFill = document.getElementById("rxFill");
-
   const uploadBar = document.getElementById("uploadBar");
   const uploadBarText = document.getElementById("uploadBarText");
   const uploadBarPct = document.getElementById("uploadBarPct");
@@ -144,11 +117,9 @@
 
   const imageInput = document.getElementById("imageInput");
   const fileInput = document.getElementById("fileInput");
-  const pickFileBtn = document.getElementById("pickFileBtn");
   const textInput = document.getElementById("textInput");
   const sendTextBtn = document.getElementById("sendTextBtn");
   const dropOverlay = document.getElementById("dropOverlay");
-  const dropOverlayText = document.getElementById("dropOverlayText");
 
   const qrModal = document.getElementById("qrModal");
   const qrImage = document.getElementById("qrImage");
@@ -163,6 +134,10 @@
   const lightboxStage = document.getElementById("lightboxStage");
 
   const toastEl = document.getElementById("toast");
+
+  function serverNow() {
+    return Date.now() + serverTimeOffset;
+  }
 
   function showToast(msg, isError = false) {
     toastEl.textContent = msg;
@@ -295,71 +270,13 @@
     return `${window.location.origin}/r/${encodeURIComponent(roomId)}`;
   }
 
-  function cacheP2PBlobForSync(id, blob) {
-    if (!id || !blob || blob.size > MAX_SYNC_SINGLE_BLOB) return;
-    if (p2pBlobs.has(id)) {
-      p2pBlobTotalBytes -= p2pBlobs.get(id).size || 0;
-      p2pBlobs.delete(id);
-    }
-    while (p2pBlobTotalBytes + blob.size > MAX_SYNC_TOTAL_BYTES && p2pBlobs.size > 0) {
-      const oldestKey = p2pBlobs.keys().next().value;
-      const oldestBlob = p2pBlobs.get(oldestKey);
-      p2pBlobs.delete(oldestKey);
-      p2pBlobTotalBytes = Math.max(0, p2pBlobTotalBytes - (oldestBlob ? oldestBlob.size : 0));
-    }
-    p2pBlobs.set(id, blob);
-    p2pBlobTotalBytes += blob.size;
-  }
-
-  function removeP2PBlobFromCache(id) {
-    const b = p2pBlobs.get(id);
-    if (b) {
-      p2pBlobs.delete(id);
-      p2pBlobTotalBytes = Math.max(0, p2pBlobTotalBytes - (b.size || 0));
-    }
-  }
-
-  function clearP2PBlobCache() {
-    p2pBlobs.clear();
-    p2pBlobTotalBytes = 0;
-  }
-
-  function updateRxProgressBar() {
-    let activeRx = null;
-    for (const p of peersMap.values()) {
-      if (p.rxState && p.rxState.showProgress) {
-        activeRx = p.rxState;
-        break;
-      }
-    }
-    if (!activeRx) {
-      rxBar.classList.add("hidden");
-      return;
-    }
-    rxBar.classList.remove("hidden");
-    rxBarText.textContent = `⚡ P2P 接收 ${activeRx.meta.fileName || "文件"}...`;
-    const pct =
-      activeRx.meta.size > 0
-        ? Math.min(100, Math.round((activeRx.receivedBytes / activeRx.meta.size) * 100))
-        : 0;
-    rxBarPct.textContent = `${pct}%`;
-    rxFill.style.width = `${pct}%`;
-  }
-
-  function revokeAllBlobUrls() {
-    for (const u of localBlobUrls.values()) {
-      URL.revokeObjectURL(u);
-    }
-    localBlobUrls.clear();
-  }
-
   function navigateHome() {
     leaveRoom();
     document.body.classList.remove("in-room");
     if (window.location.pathname !== "/") {
       history.pushState({}, "", "/");
     }
-    document.title = "RoomDrop · 跨网图片文字快传";
+    document.title = "RoomDrop · 跨网文字图片文件快传";
     roomView.classList.add("hidden");
     homeView.classList.remove("hidden");
     renderRecentRooms();
@@ -394,23 +311,18 @@
       clearInterval(ttlTimer);
       ttlTimer = null;
     }
-    closeAllPeers();
     if (activeTransfer) {
       activeTransfer.cancel();
       activeTransfer = null;
       uploadBar.classList.add("hidden");
       cancelUploadBtn.classList.add("hidden");
     }
-    rxBar.classList.add("hidden");
-    revokeAllBlobUrls();
-    clearP2PBlobCache();
-    requestedSyncIds.clear();
     hidePresenceBanner();
     closeRoomSettingsModal();
+    closePeersModal();
     currentRoom = "";
     roomSyncHistory = false;
     expiresAt = 0;
-    onlinePeers = [];
     onlinePeerInfos = [];
     messagesMap.clear();
     messageList.innerHTML = "";
@@ -428,12 +340,14 @@
     roomView.classList.remove("hidden");
     emptyState.classList.remove("hidden");
     setConnState("connecting", "连接中...");
-    updateModeBadge();
     ttlText.textContent = "2 小时无活动自动清空";
     syncVisualViewport();
 
     connectSSE(roomId);
-    ttlTimer = setInterval(updateTTLDisplay, 1000);
+    ttlTimer = setInterval(() => {
+      updateTTLDisplay();
+      updateFileExpirations();
+    }, 1000);
   }
 
   function setConnState(state, text) {
@@ -448,7 +362,7 @@
       ttlText.textContent = "2 小时无活动自动清空";
       return;
     }
-    const diff = expiresAt - Date.now();
+    const diff = expiresAt - serverNow();
     if (diff <= 0) {
       ttlText.textContent = "即将自动清空";
       return;
@@ -461,667 +375,72 @@
     ttlText.textContent = `${h}:${pad(m)}:${pad(s)} 后清空`;
   }
 
-  // ==================== WebRTC P2P Mesh ====================
-
-  function getRemotePeerIds() {
-    return onlinePeers.filter((id) => id && id !== myPeerId);
+  function isMessageFileExpired(msg) {
+    if (!msg || msg.type !== "file") return false;
+    if (msg.expired || !msg.downloadUrl) return true;
+    if (msg.fileExpiresAt && serverNow() >= msg.fileExpiresAt) return true;
+    return false;
   }
 
-  function getOpenP2PPeers() {
-    const out = [];
-    for (const pid of getRemotePeerIds()) {
-      const p = peersMap.get(pid);
-      if (p && p.dc && p.dc.readyState === "open") {
-        out.push(p);
+  function formatCountdownMS(diffMs) {
+    const totalSec = Math.max(0, Math.ceil(diffMs / 1000));
+    const m = Math.floor(totalSec / 60);
+    const s = totalSec % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(m)}:${pad(s)}`;
+  }
+
+  function applyFileExpiredDOM(row, msg) {
+    if (!row) return;
+    const fileCard = row.querySelector(".msg-file-card");
+    if (fileCard) {
+      fileCard.classList.add("expired");
+    }
+    const ttlEl = row.querySelector(".msg-file-ttl");
+    if (ttlEl) {
+      ttlEl.className = "msg-file-ttl expired";
+      ttlEl.textContent = "已过期 · 云端文件已删除";
+    }
+    const dlLink = row.querySelector(".file-dl-btn");
+    if (dlLink) {
+      const pill = document.createElement("span");
+      pill.className = "expired-pill";
+      pill.textContent = "已过期";
+      dlLink.replaceWith(pill);
+    }
+    if (msg) {
+      msg.expired = true;
+      msg.downloadUrl = "";
+    }
+  }
+
+  function markFileMessageExpired(msgId) {
+    const msg = messagesMap.get(msgId);
+    if (!msg || msg.type !== "file") return;
+    msg.expired = true;
+    msg.downloadUrl = "";
+    const row = messageList.querySelector(`[data-id="${CSS.escape(msgId)}"]`);
+    applyFileExpiredDOM(row, msg);
+  }
+
+  function updateFileExpirations() {
+    const now = serverNow();
+    for (const msg of messagesMap.values()) {
+      if (msg.type !== "file" || msg.expired) continue;
+      if (!msg.fileExpiresAt) continue;
+      const diff = msg.fileExpiresAt - now;
+      if (diff <= 0) {
+        markFileMessageExpired(msg.id);
+        continue;
+      }
+      const row = messageList.querySelector(`[data-id="${CSS.escape(msg.id)}"]`);
+      if (!row) continue;
+      const ttlEl = row.querySelector(".msg-file-ttl");
+      if (ttlEl) {
+        ttlEl.textContent = `⏱ ${formatCountdownMS(diff)} 后过期`;
+        ttlEl.classList.toggle("soon", diff <= 60 * 1000);
       }
     }
-    return out;
-  }
-
-  function canUseP2P() {
-    if (!supportsWebRTC) return false;
-    const remotes = getRemotePeerIds();
-    if (remotes.length === 0) return false;
-    return getOpenP2PPeers().length === remotes.length;
-  }
-
-  function updateModeBadge() {
-    const remotes = getRemotePeerIds();
-    const p2pReady = canUseP2P();
-
-    if (pickFileBtn) {
-      pickFileBtn.classList.toggle("locked", !p2pReady);
-      pickFileBtn.title = p2pReady
-        ? "⚡ P2P 直传任意文件（不占服务器流量，单文件最大 200MB）"
-        : "仅全员 ⚡ P2P 直连时可传任意文件（当前中转模式仅支持图片）";
-    }
-    if (dropOverlayText) {
-      dropOverlayText.textContent = p2pReady
-        ? "松开即可 ⚡ P2P 直传图片或任意文件"
-        : "松开即可发送原图（中转模式仅支持图片）";
-    }
-
-    if (!supportsWebRTC || remotes.length === 0) {
-      modeBadge.className = "mode-badge relay";
-      modeBadge.textContent = "☁️ 服务器中转";
-    } else {
-      const openCount = getOpenP2PPeers().length;
-      if (openCount === remotes.length) {
-        modeBadge.className = "mode-badge p2p";
-        modeBadge.textContent = "⚡ P2P 直连";
-      } else {
-        let anyConnecting = false;
-        for (const pid of remotes) {
-          const p = peersMap.get(pid);
-          if (p && (p.state === "connecting" || p.state === "new")) {
-            anyConnecting = true;
-            break;
-          }
-        }
-        if (anyConnecting) {
-          modeBadge.className = "mode-badge connecting";
-          modeBadge.textContent = "⚡ P2P 连接中";
-        } else {
-          modeBadge.className = "mode-badge relay";
-          modeBadge.textContent = "☁️ 服务器中转";
-        }
-      }
-    }
-    if (!peersModal.classList.contains("hidden")) {
-      renderPeersList();
-    }
-  }
-
-  function cleanupPeerRx(peerState) {
-    if (peerState && peerState.rxState) {
-      peerState.rxState = null;
-      updateRxProgressBar();
-    }
-  }
-
-  function closePeer(remotePeerId) {
-    const p = peersMap.get(remotePeerId);
-    if (!p) return;
-    peersMap.delete(remotePeerId);
-    if (p.connectTimer) {
-      clearTimeout(p.connectTimer);
-      p.connectTimer = null;
-    }
-    cleanupPeerRx(p);
-    try {
-      if (p.dc) p.dc.close();
-    } catch (_) {}
-    try {
-      if (p.pc) p.pc.close();
-    } catch (_) {}
-    updateModeBadge();
-  }
-
-  function closeAllPeers() {
-    for (const pid of Array.from(peersMap.keys())) {
-      closePeer(pid);
-    }
-  }
-
-  async function sendSignal(to, type, data) {
-    if (!currentRoom) return;
-    try {
-      await fetch(`/api/rooms/${encodeURIComponent(currentRoom)}/signal`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ from: myPeerId, to, type, data }),
-      });
-    } catch (_) {}
-  }
-
-  function syncPeers(peerList) {
-    onlinePeers = Array.isArray(peerList) ? peerList : [];
-    const activeSet = new Set(onlinePeers);
-
-    // Close peers that left
-    for (const pid of Array.from(peersMap.keys())) {
-      if (!activeSet.has(pid)) {
-        closePeer(pid);
-      }
-    }
-
-    if (supportsWebRTC) {
-      for (const remoteId of getRemotePeerIds()) {
-        if (!peersMap.has(remoteId) && myPeerId < remoteId) {
-          startPeerConnection(remoteId, true);
-        }
-      }
-    }
-    updateModeBadge();
-  }
-
-  function attachDataChannel(peerState, dc) {
-    peerState.dc = dc;
-    dc.binaryType = "arraybuffer";
-    dc.bufferedAmountLowThreshold = P2P_BUFFER_LOW;
-
-    dc.onopen = () => {
-      if (peerState.connectTimer) {
-        clearTimeout(peerState.connectTimer);
-        peerState.connectTimer = null;
-      }
-      peerState.state = "open";
-      updateModeBadge();
-      // Only advertise P2P history when room has explicitly enabled history sync
-      if (roomSyncHistory) {
-        advertiseP2PHistoryToPeer(peerState);
-      }
-    };
-    dc.onclose = () => {
-      cleanupPeerRx(peerState);
-      peerState.state = "closed";
-      updateModeBadge();
-    };
-    dc.onerror = () => {
-      cleanupPeerRx(peerState);
-      peerState.state = "failed";
-      updateModeBadge();
-    };
-    dc.onmessage = (ev) => handleP2PData(peerState, ev.data);
-  }
-
-  function startPeerConnection(remoteId, initiator) {
-    closePeer(remoteId);
-    const pc = new RTCPeerConnection(ICE_CONFIG);
-    const peerState = {
-      id: remoteId,
-      pc,
-      dc: null,
-      state: "connecting",
-      connectTimer: null,
-      pendingIce: [],
-      rxState: null,
-      sendChain: Promise.resolve(),
-    };
-    // Avoid staying stuck in "connecting" indefinitely behind strict corporate NAT/UDP firewalls
-    peerState.connectTimer = setTimeout(() => {
-      peerState.connectTimer = null;
-      if (peerState.state === "connecting" && (!peerState.dc || peerState.dc.readyState !== "open")) {
-        peerState.state = "failed";
-        updateModeBadge();
-      }
-    }, P2P_HANDSHAKE_TIMEOUT_MS);
-    peersMap.set(remoteId, peerState);
-    updateModeBadge();
-
-    pc.onicecandidate = (ev) => {
-      if (ev.candidate) {
-        sendSignal(remoteId, "ice", ev.candidate);
-      }
-    };
-
-    pc.oniceconnectionstatechange = () => {
-      const s = pc.iceConnectionState;
-      if (s === "failed" || s === "disconnected" || s === "closed") {
-        peerState.state = "failed";
-        updateModeBadge();
-      }
-    };
-
-    pc.ondatachannel = (ev) => {
-      attachDataChannel(peerState, ev.channel);
-    };
-
-    if (initiator) {
-      const dc = pc.createDataChannel("roomdrop", { ordered: true });
-      attachDataChannel(peerState, dc);
-      pc.createOffer()
-        .then((offer) => pc.setLocalDescription(offer).then(() => offer))
-        .then((offer) => sendSignal(remoteId, "offer", offer))
-        .catch(() => {
-          peerState.state = "failed";
-          updateModeBadge();
-        });
-    }
-
-    return peerState;
-  }
-
-  async function handleSignalEvent(sig) {
-    if (!supportsWebRTC || !sig || sig.to !== myPeerId || !sig.from) return;
-    const from = sig.from;
-
-    if (sig.type === "offer") {
-      const peerState = startPeerConnection(from, false);
-      try {
-        await peerState.pc.setRemoteDescription(new RTCSessionDescription(sig.data));
-        await flushPendingIce(peerState);
-        const answer = await peerState.pc.createAnswer();
-        await peerState.pc.setLocalDescription(answer);
-        await sendSignal(from, "answer", answer);
-      } catch (_) {
-        peerState.state = "failed";
-        updateModeBadge();
-      }
-      return;
-    }
-
-    const peerState = peersMap.get(from);
-    if (!peerState) return;
-
-    if (sig.type === "answer") {
-      try {
-        await peerState.pc.setRemoteDescription(new RTCSessionDescription(sig.data));
-        await flushPendingIce(peerState);
-      } catch (_) {
-        peerState.state = "failed";
-        updateModeBadge();
-      }
-      return;
-    }
-
-    if (sig.type === "ice") {
-      if (peerState.pc.remoteDescription) {
-        try {
-          await peerState.pc.addIceCandidate(new RTCIceCandidate(sig.data));
-        } catch (_) {}
-      } else {
-        peerState.pendingIce.push(sig.data);
-      }
-    }
-  }
-
-  async function flushPendingIce(peerState) {
-    while (peerState.pendingIce.length > 0) {
-      const cand = peerState.pendingIce.shift();
-      try {
-        await peerState.pc.addIceCandidate(new RTCIceCandidate(cand));
-      } catch (_) {}
-    }
-  }
-
-  function handleP2PData(peerState, payload) {
-    if (typeof payload === "string") {
-      let msg;
-      try {
-        msg = JSON.parse(payload);
-      } catch (_) {
-        return;
-      }
-
-      if (msg.kind === "text") {
-        requestedSyncIds.delete(msg.id);
-        appendMessage(
-          {
-            id: msg.id,
-            roomId: currentRoom,
-            type: "text",
-            text: msg.text,
-            clientId: msg.clientId,
-            senderName: msg.senderName || "",
-            createdAt: msg.createdAt || Date.now(),
-            via: "p2p",
-          },
-          !msg.isSync
-        );
-      } else if (msg.kind === "img_start" || msg.kind === "file_start") {
-        peerState.rxState = {
-          meta: msg,
-          msgType: msg.kind === "file_start" ? "file" : "image",
-          chunks: [],
-          receivedBytes: 0,
-          showProgress: (msg.size || 0) >= 512 * 1024,
-        };
-        updateRxProgressBar();
-      } else if (msg.kind === "transfer_cancel") {
-        const rx = peerState.rxState;
-        if (rx && rx.meta && rx.meta.id === msg.id) {
-          cleanupPeerRx(peerState);
-          showToast("对方已取消文件发送");
-        }
-      } else if (msg.kind === "img_end" || msg.kind === "file_end") {
-        const rx = peerState.rxState;
-        cleanupPeerRx(peerState);
-        if (!rx || !rx.meta || rx.meta.id !== msg.id) return;
-        const blob = new Blob(rx.chunks, { type: rx.meta.mimeType || "application/octet-stream" });
-        const blobUrl = URL.createObjectURL(blob);
-        localBlobUrls.set(rx.meta.id, blobUrl);
-        cacheP2PBlobForSync(rx.meta.id, blob);
-        requestedSyncIds.delete(rx.meta.id);
-        appendMessage(
-          {
-            id: rx.meta.id,
-            roomId: currentRoom,
-            type: rx.msgType,
-            clientId: rx.meta.clientId,
-            senderName: rx.meta.senderName || "",
-            fileName: rx.meta.fileName,
-            mimeType: rx.meta.mimeType,
-            size: rx.meta.size || blob.size,
-            imageUrl: rx.msgType === "image" ? blobUrl : "",
-            downloadUrl: blobUrl,
-            createdAt: rx.meta.createdAt || Date.now(),
-            via: "p2p",
-          },
-          !rx.meta.isSync
-        );
-      } else if (msg.kind === "sync_index" && Array.isArray(msg.ids)) {
-        if (!roomSyncHistory) return;
-        const needed = [];
-        for (const id of msg.ids) {
-          if (id && !messagesMap.has(id) && !requestedSyncIds.has(id)) {
-            requestedSyncIds.add(id);
-            needed.push(id);
-          }
-        }
-        if (needed.length > 0) {
-          enqueuePeerSend(peerState, async () => {
-            if (peerState.dc && peerState.dc.readyState === "open") {
-              peerState.dc.send(JSON.stringify({ kind: "sync_fetch", ids: needed }));
-            }
-          }).catch(() => {});
-        }
-      } else if (msg.kind === "sync_fetch" && Array.isArray(msg.ids)) {
-        if (!roomSyncHistory) return;
-        sendHistoryItemsToPeer(peerState, msg.ids);
-      } else if (msg.kind === "delete" && msg.id) {
-        removeMessageEl(msg.id);
-      } else if (msg.kind === "clear") {
-        clearLocalMessagesOnly();
-        showToast("房间已清空");
-      }
-      return;
-    }
-
-    // Binary chunk (image or file)
-    if (payload instanceof ArrayBuffer && peerState.rxState) {
-      peerState.rxState.chunks.push(payload);
-      peerState.rxState.receivedBytes += payload.byteLength;
-      if (peerState.rxState.showProgress) {
-        updateRxProgressBar();
-      }
-    }
-  }
-
-  function makeCancelledError() {
-    const err = new Error("CANCELLED");
-    err.cancelled = true;
-    return err;
-  }
-
-  function waitForDCBuffer(dc, transferCtx) {
-    if (transferCtx && transferCtx.cancelled) {
-      return Promise.reject(makeCancelledError());
-    }
-    if (dc.readyState !== "open") {
-      return Promise.reject(new Error("P2P 通道已断开"));
-    }
-    if (dc.bufferedAmount <= P2P_BUFFER_HIGH) {
-      return Promise.resolve();
-    }
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        cleanup();
-        reject(new Error("P2P 发送超时"));
-      }, 8000);
-      const onLow = () => {
-        cleanup();
-        resolve();
-      };
-      const onClose = () => {
-        cleanup();
-        reject(new Error("P2P 通道已断开"));
-      };
-      const onCancel = () => {
-        cleanup();
-        reject(makeCancelledError());
-      };
-      const cleanup = () => {
-        clearTimeout(timer);
-        dc.removeEventListener("bufferedamountlow", onLow);
-        dc.removeEventListener("close", onClose);
-        if (transferCtx) transferCtx.offCancel(onCancel);
-      };
-      dc.addEventListener("bufferedamountlow", onLow);
-      dc.addEventListener("close", onClose);
-      if (transferCtx) transferCtx.onCancel(onCancel);
-    });
-  }
-
-  function enqueuePeerSend(peerState, fn) {
-    const next = peerState.sendChain.then(fn, fn);
-    peerState.sendChain = next.catch(() => {});
-    return next;
-  }
-
-  function advertiseP2PHistoryToPeer(peerState) {
-    if (!roomSyncHistory) return;
-    const p2pIds = getLocalP2PMessageIds();
-    if (p2pIds.length === 0) return;
-    enqueuePeerSend(peerState, async () => {
-      if (peerState.dc && peerState.dc.readyState === "open") {
-        peerState.dc.send(JSON.stringify({ kind: "sync_index", ids: p2pIds }));
-      }
-    }).catch(() => {});
-  }
-
-  function advertiseP2PHistoryToAllPeers() {
-    if (!roomSyncHistory) return;
-    for (const p of getOpenP2PPeers()) {
-      advertiseP2PHistoryToPeer(p);
-    }
-  }
-
-  function getLocalP2PMessageIds() {
-    const items = [];
-    for (const m of messagesMap.values()) {
-      if (m.via === "p2p") {
-        if (m.type === "text" || ((m.type === "image" || m.type === "file") && p2pBlobs.has(m.id))) {
-          items.push(m);
-        }
-      }
-    }
-    items.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-    return items.map((m) => m.id);
-  }
-
-  async function streamBlobOverDC(dc, blob, startKind, endKind, meta, onProgress, transferCtx) {
-    dc.send(JSON.stringify({ kind: startKind, ...meta }));
-    const total = blob.size;
-    const sendCancelNotice = () => {
-      if (dc.readyState === "open") {
-        try {
-          dc.send(JSON.stringify({ kind: "transfer_cancel", id: meta.id }));
-        } catch (_) {}
-      }
-    };
-    try {
-      for (let sliceStart = 0; sliceStart < total; sliceStart += P2P_READ_SLICE_BYTES) {
-        if (transferCtx && transferCtx.cancelled) {
-          throw makeCancelledError();
-        }
-        const sliceEnd = Math.min(sliceStart + P2P_READ_SLICE_BYTES, total);
-        const buf = await blob.slice(sliceStart, sliceEnd).arrayBuffer();
-        for (let off = 0; off < buf.byteLength; off += P2P_CHUNK_BYTES) {
-          await waitForDCBuffer(dc, transferCtx);
-          const end = Math.min(off + P2P_CHUNK_BYTES, buf.byteLength);
-          dc.send(buf.slice(off, end));
-          if (onProgress && total > 0) {
-            onProgress(Math.round(((sliceStart + end) / total) * 100));
-          }
-        }
-      }
-      await waitForDCBuffer(dc, transferCtx);
-      dc.send(JSON.stringify({ kind: endKind, id: meta.id }));
-      if (onProgress) onProgress(100);
-    } catch (err) {
-      if (err && err.cancelled) {
-        sendCancelNotice();
-      }
-      throw err;
-    }
-  }
-
-  function sendHistoryItemsToPeer(peerState, ids) {
-    for (const id of ids) {
-      const m = messagesMap.get(id);
-      if (!m || m.via !== "p2p") continue;
-      if (m.type === "text") {
-        const payload = JSON.stringify({
-          kind: "text",
-          id: m.id,
-          text: m.text,
-          clientId: m.clientId,
-          senderName: m.senderName || "",
-          createdAt: m.createdAt,
-          isSync: true,
-        });
-        enqueuePeerSend(peerState, async () => {
-          if (peerState.dc && peerState.dc.readyState === "open") {
-            peerState.dc.send(payload);
-          }
-        }).catch(() => {});
-      } else if (m.type === "image" || m.type === "file") {
-        const blob = p2pBlobs.get(m.id);
-        if (!blob) continue;
-        const startKind = m.type === "file" ? "file_start" : "img_start";
-        const endKind = m.type === "file" ? "file_end" : "img_end";
-        enqueuePeerSend(peerState, async () => {
-          if (!peerState.dc || peerState.dc.readyState !== "open") return;
-          await streamBlobOverDC(
-            peerState.dc,
-            blob,
-            startKind,
-            endKind,
-            {
-              id: m.id,
-              clientId: m.clientId,
-              senderName: m.senderName || "",
-              fileName: m.fileName,
-              mimeType: m.mimeType,
-              size: blob.size,
-              createdAt: m.createdAt,
-              isSync: true,
-            },
-            null
-          );
-        }).catch(() => {});
-      }
-    }
-  }
-
-  function broadcastP2PControl(obj) {
-    const payload = JSON.stringify(obj);
-    for (const p of getOpenP2PPeers()) {
-      enqueuePeerSend(p, async () => {
-        if (p.dc && p.dc.readyState === "open") {
-          p.dc.send(payload);
-        }
-      }).catch(() => {});
-    }
-  }
-
-  async function sendTextOverP2P(text) {
-    const peers = getOpenP2PPeers();
-    if (!canUseP2P() || peers.length === 0) {
-      throw new Error("no p2p");
-    }
-    const senderName = getMyDisplayName(currentRoom);
-    const msg = {
-      id: makeRandomId("m-"),
-      roomId: currentRoom,
-      type: "text",
-      text,
-      clientId,
-      senderName,
-      createdAt: Date.now(),
-      via: "p2p",
-    };
-    const payload = JSON.stringify({
-      kind: "text",
-      id: msg.id,
-      text: msg.text,
-      clientId: msg.clientId,
-      senderName,
-      createdAt: msg.createdAt,
-    });
-
-    await Promise.all(
-      peers.map((p) =>
-        enqueuePeerSend(p, async () => {
-          if (!p.dc || p.dc.readyState !== "open") {
-            throw new Error("P2P 通道关闭");
-          }
-          p.dc.send(payload);
-        })
-      )
-    );
-    return msg;
-  }
-
-  async function sendBlobOverP2P(file, msgType, onProgress, transferCtx) {
-    const peers = getOpenP2PPeers();
-    if (!canUseP2P() || peers.length === 0) {
-      throw new Error("no p2p");
-    }
-
-    const msgId = makeRandomId(msgType === "file" ? "f-" : "img-");
-    const fileName = file.name || (msgType === "file" ? `file-${Date.now()}` : `image-${Date.now()}.png`);
-    const mimeType = file.type || (msgType === "file" ? "application/octet-stream" : "image/png");
-    const senderName = getMyDisplayName(currentRoom);
-    const createdAt = Date.now();
-    const startKind = msgType === "file" ? "file_start" : "img_start";
-    const endKind = msgType === "file" ? "file_end" : "img_end";
-
-    const progressPerPeer = new Array(peers.length).fill(0);
-    const reportProgress = () => {
-      const sum = progressPerPeer.reduce((a, b) => a + b, 0);
-      const pct = Math.min(100, Math.round(sum / peers.length));
-      onProgress(pct);
-    };
-
-    await Promise.all(
-      peers.map((p, idx) =>
-        enqueuePeerSend(p, async () => {
-          if (!p.dc || p.dc.readyState !== "open") {
-            throw new Error("P2P 通道关闭");
-          }
-          await streamBlobOverDC(
-            p.dc,
-            file,
-            startKind,
-            endKind,
-            {
-              id: msgId,
-              clientId,
-              senderName,
-              fileName,
-              mimeType,
-              size: file.size,
-              createdAt,
-            },
-            (pct) => {
-              progressPerPeer[idx] = pct;
-              reportProgress();
-            },
-            transferCtx
-          );
-        })
-      )
-    );
-
-    const blobUrl = URL.createObjectURL(file);
-    localBlobUrls.set(msgId, blobUrl);
-    cacheP2PBlobForSync(msgId, file);
-    return {
-      id: msgId,
-      roomId: currentRoom,
-      type: msgType,
-      clientId,
-      senderName,
-      fileName,
-      mimeType,
-      size: file.size,
-      imageUrl: msgType === "image" ? blobUrl : "",
-      downloadUrl: blobUrl,
-      createdAt,
-      via: "p2p",
-    };
   }
 
   function shortPeerTag(peerId) {
@@ -1165,6 +484,15 @@
 
   // ==================== SSE & Server Sync ====================
 
+  function applySnapshotMeta(snap) {
+    if (snap.serverTime) {
+      serverTimeOffset = snap.serverTime - Date.now();
+    }
+    if (snap.maxFileBytes && snap.maxFileBytes > 0) {
+      maxFileBytes = snap.maxFileBytes;
+    }
+  }
+
   function connectSSE(roomId) {
     if (eventSource) {
       eventSource.close();
@@ -1178,6 +506,7 @@
       if (currentRoom !== roomId) return;
       try {
         const snap = JSON.parse(e.data);
+        applySnapshotMeta(snap);
         roomSyncHistory = Boolean(snap.syncHistory);
         updateSyncHistoryUI();
         onlinePeerInfos = Array.isArray(snap.peerInfos) ? snap.peerInfos : [];
@@ -1185,7 +514,7 @@
         expiresAt = snap.expiresAt || 0;
         updateTTLDisplay();
         mergeServerMessages(snap.messages || [], roomSyncHistory);
-        syncPeers(snap.peers || [myPeerId]);
+        updateFileExpirations();
         if (!peersModal.classList.contains("hidden")) renderPeersList();
 
         // If EventSource auto-reconnected with a stale URL after a rename, re-sync saved nickname
@@ -1213,7 +542,6 @@
           if (roomSyncHistory) {
             appendSystemNotice("leave", "🔓 房间已开启历史记录同步");
             syncRoomSnapshot();
-            advertiseP2PHistoryToAllPeers();
           } else {
             appendSystemNotice("join", "🔒 房间已关闭历史同步（新加入设备看不到历史记录）");
           }
@@ -1228,7 +556,6 @@
         onlinePeerInfos = Array.isArray(data.peerInfos) ? data.peerInfos : onlinePeerInfos;
         const count = data.online || 1;
         setConnState("online", `${count} 台在线`);
-        syncPeers(data.peers || [myPeerId]);
         if (!peersModal.classList.contains("hidden")) renderPeersList();
 
         if (data.actor && data.actor.id && data.actor.id !== myPeerId) {
@@ -1248,13 +575,6 @@
       } catch (_) {}
     });
 
-    es.addEventListener("signal", (e) => {
-      if (currentRoom !== roomId) return;
-      try {
-        handleSignalEvent(JSON.parse(e.data));
-      } catch (_) {}
-    });
-
     es.addEventListener("message", (e) => {
       if (currentRoom !== roomId) return;
       try {
@@ -1264,8 +584,18 @@
           updateTTLDisplay();
         }
         if (data.message) {
-          data.message.via = "relay";
           appendMessage(data.message, true);
+        }
+      } catch (_) {}
+    });
+
+    es.addEventListener("file_expired", (e) => {
+      if (currentRoom !== roomId) return;
+      try {
+        const data = JSON.parse(e.data);
+        const ids = Array.isArray(data.ids) ? data.ids : data.id ? [data.id] : [];
+        for (const id of ids) {
+          markFileMessageExpired(id);
         }
       } catch (_) {}
     });
@@ -1300,9 +630,6 @@
   }
 
   function clearLocalMessagesOnly() {
-    revokeAllBlobUrls();
-    clearP2PBlobCache();
-    requestedSyncIds.clear();
     messagesMap.clear();
     messageList.innerHTML = "";
     emptyState.classList.remove("hidden");
@@ -1314,29 +641,31 @@
       const res = await fetch(`/api/rooms/${encodeURIComponent(currentRoom)}`, { cache: "no-store" });
       if (!res.ok) return;
       const snap = await res.json();
+      applySnapshotMeta(snap);
       roomSyncHistory = Boolean(snap.syncHistory);
       updateSyncHistoryUI();
       expiresAt = snap.expiresAt || 0;
       updateTTLDisplay();
       mergeServerMessages(snap.messages || [], roomSyncHistory);
+      updateFileExpirations();
     } catch (_) {}
   }
 
-  // Merge server messages without wiping in-memory P2P messages (or live messages when syncHistory is off)
-  function mergeServerMessages(serverList, allowPruneRelay = true) {
-    if (allowPruneRelay) {
+  function mergeServerMessages(serverList, allowPrune = true) {
+    if (allowPrune) {
       const serverIds = new Set(serverList.map((m) => m.id));
-      for (const [id, m] of Array.from(messagesMap.entries())) {
-        if (m.via !== "p2p" && !serverIds.has(id)) {
+      for (const id of Array.from(messagesMap.keys())) {
+        if (!serverIds.has(id)) {
           removeMessageEl(id);
         }
       }
     }
     const hadAny = messagesMap.size > 0;
     for (const msg of serverList) {
-      msg.via = "relay";
       if (!messagesMap.has(msg.id)) {
         appendMessage(msg, false);
+      } else if (msg.type === "file" && msg.expired) {
+        markFileMessageExpired(msg.id);
       }
     }
     if (messagesMap.size === 0) {
@@ -1349,8 +678,12 @@
   // ==================== Message Rendering ====================
 
   function appendMessage(msg, smooth) {
-    if (messagesMap.has(msg.id)) return;
-    if (!msg.via) msg.via = "relay";
+    if (messagesMap.has(msg.id)) {
+      if (msg.type === "file" && msg.expired) {
+        markFileMessageExpired(msg.id);
+      }
+      return;
+    }
     messagesMap.set(msg.id, msg);
     emptyState.classList.add("hidden");
 
@@ -1465,8 +798,14 @@
       footer.appendChild(actions);
       card.appendChild(footer);
     } else if (msg.type === "file") {
+      const expired = isMessageFileExpired(msg);
+      if (expired) {
+        msg.expired = true;
+        msg.downloadUrl = "";
+      }
+
       const fileCard = document.createElement("div");
-      fileCard.className = "msg-file-card";
+      fileCard.className = "msg-file-card" + (expired ? " expired" : "");
 
       const extBadge = document.createElement("div");
       extBadge.className = "msg-file-ext";
@@ -1481,7 +820,21 @@
 
       const sizeEl = document.createElement("div");
       sizeEl.className = "msg-file-size";
-      sizeEl.textContent = formatBytes(msg.size || 0);
+
+      const bytesSpan = document.createElement("span");
+      bytesSpan.textContent = formatBytes(msg.size || 0);
+      sizeEl.appendChild(bytesSpan);
+
+      const ttlEl = document.createElement("span");
+      if (expired) {
+        ttlEl.className = "msg-file-ttl expired";
+        ttlEl.textContent = "已过期 · 云端文件已删除";
+      } else {
+        const diff = msg.fileExpiresAt ? msg.fileExpiresAt - serverNow() : 0;
+        ttlEl.className = "msg-file-ttl" + (diff <= 60 * 1000 ? " soon" : "");
+        ttlEl.textContent = msg.fileExpiresAt ? `⏱ ${formatCountdownMS(diff)} 后过期` : "⏱ 10:00 后过期";
+      }
+      sizeEl.appendChild(ttlEl);
 
       meta.appendChild(nameEl);
       meta.appendChild(sizeEl);
@@ -1496,15 +849,29 @@
       const actions = document.createElement("div");
       actions.className = "msg-actions";
 
-      const dlLink = document.createElement("a");
-      dlLink.className = "action-icon-btn primary";
-      dlLink.href = msg.downloadUrl;
-      dlLink.download = msg.fileName || "file";
-      dlLink.innerHTML = ICONS.download;
-      dlLink.title = "下载文件";
-      dlLink.setAttribute("aria-label", "下载文件");
+      if (expired) {
+        const pill = document.createElement("span");
+        pill.className = "expired-pill";
+        pill.textContent = "已过期";
+        actions.appendChild(pill);
+      } else {
+        const dlLink = document.createElement("a");
+        dlLink.className = "action-icon-btn primary file-dl-btn";
+        dlLink.href = msg.downloadUrl;
+        dlLink.download = msg.fileName || "file";
+        dlLink.innerHTML = ICONS.download;
+        dlLink.title = "下载文件";
+        dlLink.setAttribute("aria-label", "下载文件");
+        dlLink.addEventListener("click", (e) => {
+          if (isMessageFileExpired(msg)) {
+            e.preventDefault();
+            markFileMessageExpired(msg.id);
+            showToast("该文件已过期并已从云端自动删除", true);
+          }
+        });
+        actions.appendChild(dlLink);
+      }
 
-      actions.appendChild(dlLink);
       actions.appendChild(createDeleteButton(msg));
       footer.appendChild(actions);
       card.appendChild(footer);
@@ -1536,9 +903,8 @@
     timeEl.appendChild(document.createTextNode(formatTime(msg.createdAt)));
 
     const badge = document.createElement("span");
-    const isP2P = msg.via === "p2p";
-    badge.className = "via-tag " + (isP2P ? "p2p" : "relay");
-    badge.textContent = isP2P ? "⚡P2P" : "☁️中转";
+    badge.className = "via-tag relay";
+    badge.textContent = "☁️中继";
     timeEl.appendChild(badge);
     return timeEl;
   }
@@ -1551,11 +917,6 @@
     btn.title = "删除";
     btn.setAttribute("aria-label", "删除");
     btn.addEventListener("click", async () => {
-      if (msg.via === "p2p") {
-        removeMessageEl(msg.id);
-        broadcastP2PControl({ kind: "delete", id: msg.id });
-        return;
-      }
       try {
         const res = await fetch(
           `/api/rooms/${encodeURIComponent(currentRoom)}/messages/${encodeURIComponent(msg.id)}`,
@@ -1576,13 +937,6 @@
 
   function removeMessageEl(msgId) {
     messagesMap.delete(msgId);
-    removeP2PBlobFromCache(msgId);
-    requestedSyncIds.delete(msgId);
-    const blobUrl = localBlobUrls.get(msgId);
-    if (blobUrl) {
-      URL.revokeObjectURL(blobUrl);
-      localBlobUrls.delete(msgId);
-    }
     const el = messageList.querySelector(`[data-id="${CSS.escape(msgId)}"]`);
     if (el) el.remove();
     if (messagesMap.size === 0) {
@@ -1650,7 +1004,7 @@
     return name.slice(idx + 1).slice(0, 5).toUpperCase();
   }
 
-  // ==================== Sending (P2P First -> Server Fallback) ====================
+  // ==================== Sending (Server Relay) ====================
 
   async function sendText() {
     const text = textInput.value;
@@ -1662,18 +1016,6 @@
     sendTextBtn.disabled = true;
 
     try {
-      // Try P2P first when all online peers have open DataChannels
-      if (canUseP2P()) {
-        try {
-          const p2pMsg = await sendTextOverP2P(text);
-          appendMessage(p2pMsg, true);
-          return;
-        } catch (_) {
-          // Fall back seamlessly to server relay
-          updateModeBadge();
-        }
-      }
-
       const res = await fetch(`/api/rooms/${encodeURIComponent(currentRoom)}/text`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1693,7 +1035,6 @@
         updateTTLDisplay();
       }
       if (data.message) {
-        data.message.via = "relay";
         appendMessage(data.message, true);
       }
     } catch (_) {
@@ -1716,16 +1057,9 @@
   }
 
   function createTransferContext() {
-    const listeners = new Set();
     return {
       cancelled: false,
       abort: null,
-      onCancel(fn) {
-        listeners.add(fn);
-      },
-      offCancel(fn) {
-        listeners.delete(fn);
-      },
       cancel() {
         if (this.cancelled) return;
         this.cancelled = true;
@@ -1734,22 +1068,16 @@
             this.abort();
           } catch (_) {}
         }
-        for (const fn of Array.from(listeners)) {
-          try {
-            fn();
-          } catch (_) {}
-        }
-        listeners.clear();
       },
     };
   }
 
-  async function sendFiles(fileList) {
+  async function sendFiles(fileList, forceAsFile = false) {
     if (!currentRoom) return;
     const files = Array.from(fileList || []).filter((f) => f && f.size > 0);
     if (!files.length) return;
     if (activeTransfer) {
-      showToast("当前已有传输任务进行中，请先等待或取消", true);
+      showToast("当前已有上传任务进行中，请先等待或取消", true);
       return;
     }
 
@@ -1758,70 +1086,26 @@
     uploadBar.classList.remove("hidden");
     cancelUploadBtn.classList.remove("hidden");
 
-    let p2pCount = 0;
-    let relayCount = 0;
+    let imgCount = 0;
+    let fileCount = 0;
 
     try {
       for (let i = 0; i < files.length; i++) {
         if (transferCtx.cancelled) break;
 
         const file = files[i];
-        const isImg = isLikelyImageFile(file);
-        const p2pReady = canUseP2P();
-
-        // Server relay strictly allows images only
-        if (!isImg && !p2pReady) {
-          showToast("当前为服务器中转模式仅支持图片；全员 ⚡ P2P 直连后可传任意文件", true);
-          continue;
-        }
-
-        const maxBytes = isImg ? MAX_IMAGE_BYTES : MAX_P2P_FILE_BYTES;
-        if (file.size > maxBytes) {
-          const limitLabel = isImg ? "20MB" : "200MB";
-          showToast(`${file.name || "文件"} 超过 ${limitLabel} 限制`, true);
-          continue;
-        }
-
+        const uploadAsImage = !forceAsFile && isLikelyImageFile(file) && file.size <= MAX_IMAGE_BYTES;
         const idxLabel = files.length > 1 ? ` (${i + 1}/${files.length})` : "";
-        let sentViaP2P = false;
 
-        if (p2pReady) {
-          uploadBarText.textContent = isImg
-            ? `⚡ P2P 直传原图${idxLabel}...`
-            : `⚡ P2P 直传 ${file.name || "文件"}${idxLabel}...`;
+        if (uploadAsImage) {
+          uploadBarText.textContent = `☁️ 正在上传原图${idxLabel}...`;
           uploadBarPct.textContent = "0%";
           uploadFill.style.width = "0%";
           try {
-            const p2pMsg = await sendBlobOverP2P(
+            const res = await uploadMultipart(
+              `/api/rooms/${encodeURIComponent(currentRoom)}/images`,
               file,
-              isImg ? "image" : "file",
-              (pct) => {
-                uploadBarPct.textContent = `${pct}%`;
-                uploadFill.style.width = `${pct}%`;
-              },
-              transferCtx
-            );
-            appendMessage(p2pMsg, true);
-            p2pCount++;
-            sentViaP2P = true;
-          } catch (err) {
-            if (err && err.cancelled) break;
-            updateModeBadge();
-            if (!isImg) {
-              showToast("P2P 中断，普通文件不走服务器中转，请重连后再试", true);
-              continue;
-            }
-            showToast("P2P 中断，图片自动切换服务器中转");
-          }
-        }
-
-        if (!sentViaP2P && isImg && !transferCtx.cancelled) {
-          uploadBarText.textContent = `☁️ 中转上传原图${idxLabel}...`;
-          uploadBarPct.textContent = "0%";
-          uploadFill.style.width = "0%";
-          try {
-            const res = await uploadSingleImage(
-              file,
+              file.name || `screenshot-${Date.now()}.png`,
               (pct) => {
                 uploadBarPct.textContent = `${pct}%`;
                 uploadFill.style.width = `${pct}%`;
@@ -1834,15 +1118,53 @@
             }
             if (Array.isArray(res.messages)) {
               for (const m of res.messages) {
-                m.via = "relay";
                 appendMessage(m, true);
               }
             }
-            relayCount++;
+            imgCount++;
           } catch (err) {
             if (err && err.cancelled) break;
             showToast(err.message || "图片上传失败", true);
           }
+          continue;
+        }
+
+        if (file.size > maxFileBytes) {
+          const limitMB = Math.round(maxFileBytes / (1024 * 1024));
+          showToast(`${file.name || "文件"} 超过 ${limitMB}MB 限制`, true);
+          continue;
+        }
+
+        uploadBarText.textContent = `☁️ 正在上传文件 ${file.name || ""}${idxLabel}...`;
+        uploadBarPct.textContent = "0%";
+        uploadFill.style.width = "0%";
+        try {
+          const res = await uploadMultipart(
+            `/api/rooms/${encodeURIComponent(currentRoom)}/files`,
+            file,
+            file.name || `file-${Date.now()}`,
+            (pct) => {
+              uploadBarPct.textContent = `${pct}%`;
+              uploadFill.style.width = `${pct}%`;
+            },
+            transferCtx
+          );
+          if (res.serverTime) {
+            serverTimeOffset = res.serverTime - Date.now();
+          }
+          if (res.expiresAt) {
+            expiresAt = res.expiresAt;
+            updateTTLDisplay();
+          }
+          if (Array.isArray(res.messages)) {
+            for (const m of res.messages) {
+              appendMessage(m, true);
+            }
+          }
+          fileCount++;
+        } catch (err) {
+          if (err && err.cancelled) break;
+          showToast(err.message || "文件上传失败", true);
         }
       }
     } finally {
@@ -1856,23 +1178,25 @@
       return;
     }
 
-    const total = p2pCount + relayCount;
+    const total = imgCount + fileCount;
     if (total > 0) {
-      if (p2pCount > 0 && relayCount === 0) {
-        showToast(p2pCount > 1 ? `⚡ P2P 已直传 ${p2pCount} 个项目` : "⚡ P2P 直传完成");
+      if (fileCount > 0 && imgCount === 0) {
+        showToast(fileCount > 1 ? `已上传 ${fileCount} 个文件（10 分钟后自动清理）` : "文件已上传（10 分钟后自动清理）");
+      } else if (imgCount > 0 && fileCount === 0) {
+        showToast(imgCount > 1 ? `已发送 ${imgCount} 张原图` : "原图已发送");
       } else {
-        showToast(total > 1 ? `已发送 ${total} 张原图` : "原图已发送");
+        showToast(`已上传 ${total} 个项目`);
       }
     }
   }
 
-  function uploadSingleImage(file, onProgress, transferCtx) {
+  function uploadMultipart(endpoint, file, fallbackName, onProgress, transferCtx) {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       if (transferCtx) {
         transferCtx.abort = () => xhr.abort();
       }
-      xhr.open("POST", `/api/rooms/${encodeURIComponent(currentRoom)}/images`);
+      xhr.open("POST", endpoint);
       xhr.upload.onprogress = (e) => {
         if (e.lengthComputable) {
           onProgress(Math.min(100, Math.round((e.loaded / e.total) * 100)));
@@ -1903,10 +1227,10 @@
       };
 
       const fd = new FormData();
+      // Always append metadata fields before file so server MultipartReader streams cleanly
       fd.append("clientId", clientId);
       fd.append("senderName", getMyDisplayName(currentRoom));
-      const name = file.name || `screenshot-${Date.now()}.png`;
-      fd.append("file", file, name);
+      fd.append("file", file, fallbackName);
       xhr.send(fd);
     });
   }
@@ -1972,7 +1296,7 @@
     }
     if (syncHistoryDesc) {
       syncHistoryDesc.textContent = roomSyncHistory
-        ? "当前已开启：新加入本房间的设备会自动同步历史文字、图片与 P2P 缓存文件。"
+        ? "当前已开启：新加入本房间的设备会自动同步历史文字、图片与文件记录。"
         : "当前已关闭（隐私保护）：新进房间的设备看不到之前的聊天与文件，仅接收加入后的新消息。";
     }
   }
@@ -2037,11 +1361,9 @@
       item.appendChild(infoBox);
 
       if (!isSelf) {
-        const peerConn = peersMap.get(info.id);
-        const isP2P = Boolean(peerConn && peerConn.dc && peerConn.dc.readyState === "open");
         const connTag = document.createElement("span");
-        connTag.className = "peer-conn-tag " + (isP2P ? "p2p" : "relay");
-        connTag.textContent = isP2P ? "⚡ P2P" : "☁️ 中转";
+        connTag.className = "peer-conn-tag relay";
+        connTag.textContent = "☁️ 中继";
         item.appendChild(connTag);
       }
 
@@ -2102,7 +1424,6 @@
       showToast(nextVal ? "已开启历史记录同步" : "已关闭历史同步（隐私保护）");
       if (nextVal) {
         syncRoomSnapshot();
-        advertiseP2PHistoryToAllPeers();
       }
     } catch (_) {
       syncHistoryToggle.checked = roomSyncHistory;
@@ -2134,7 +1455,6 @@
         if (Array.isArray(data.peerInfos) && data.peerInfos.length > 0) {
           onlinePeerInfos = data.peerInfos;
         } else {
-          // Local update fallback if SSE is momentarily reconnecting
           const selfItem = onlinePeerInfos.find((p) => p.id === myPeerId);
           if (selfItem) selfItem.name = effectiveName;
         }
@@ -2172,7 +1492,6 @@
     if (!window.confirm(`确定清空房间「${currentRoom}」中的所有消息和文件吗？`)) {
       return;
     }
-    broadcastP2PControl({ kind: "clear" });
     clearLocalMessagesOnly();
     try {
       const res = await fetch(`/api/rooms/${encodeURIComponent(currentRoom)}`, {
@@ -2190,14 +1509,7 @@
     if (imageInput.files && imageInput.files.length) {
       const selected = Array.from(imageInput.files);
       imageInput.value = "";
-      sendFiles(selected);
-    }
-  });
-
-  pickFileBtn.addEventListener("click", (e) => {
-    if (!canUseP2P()) {
-      e.preventDefault();
-      showToast("当前为服务器中转模式仅支持图片；全员 ⚡ P2P 直连后可传任意文件", true);
+      sendFiles(selected, false);
     }
   });
 
@@ -2205,7 +1517,7 @@
     if (fileInput.files && fileInput.files.length) {
       const selected = Array.from(fileInput.files);
       fileInput.value = "";
-      sendFiles(selected);
+      sendFiles(selected, true);
     }
   });
 
@@ -2282,23 +1594,23 @@
     if (!currentRoom) return;
     const cd = e.clipboardData;
     if (!cd) return;
-    const imageFiles = [];
+    const pastedFiles = [];
     if (cd.items) {
       for (const item of cd.items) {
-        if (item.kind === "file" && (!item.type || item.type.startsWith("image/"))) {
+        if (item.kind === "file") {
           const f = item.getAsFile();
-          if (f && (!f.type || f.type.startsWith("image/"))) imageFiles.push(f);
+          if (f && f.size > 0) pastedFiles.push(f);
         }
       }
     }
-    if (imageFiles.length === 0 && cd.files && cd.files.length) {
+    if (pastedFiles.length === 0 && cd.files && cd.files.length) {
       for (const f of cd.files) {
-        if (isLikelyImageFile(f)) imageFiles.push(f);
+        if (f && f.size > 0) pastedFiles.push(f);
       }
     }
-    if (imageFiles.length > 0) {
+    if (pastedFiles.length > 0) {
       e.preventDefault();
-      sendFiles(imageFiles);
+      sendFiles(pastedFiles, false);
     }
   });
 
@@ -2329,16 +1641,7 @@
     if (!currentRoom || !e.dataTransfer || !e.dataTransfer.files) return;
     const dropped = Array.from(e.dataTransfer.files);
     if (!dropped.length) return;
-    if (canUseP2P()) {
-      sendFiles(dropped);
-      return;
-    }
-    const imgs = dropped.filter(isLikelyImageFile);
-    if (!imgs.length) {
-      showToast("当前为服务器中转模式仅支持图片；全员 ⚡ P2P 直连后可拖拽任意文件", true);
-      return;
-    }
-    sendFiles(imgs);
+    sendFiles(dropped, false);
   });
 
   lightboxClose.addEventListener("click", closeLightbox);
@@ -2358,6 +1661,7 @@
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible" && currentRoom) {
       syncRoomSnapshot();
+      updateFileExpirations();
       if (!eventSource || eventSource.readyState === EventSource.CLOSED) {
         connectSSE(currentRoom);
       }

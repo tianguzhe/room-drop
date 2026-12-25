@@ -1,4 +1,5 @@
 .git
+.github
 .gitignore
 .DS_Store
 ._*

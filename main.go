@@ -76,15 +76,14 @@ func (rl *rateLimiter) AllowWithLimit(ip string, ratePerSec, burst float64) bool
 }
 
 type Server struct {
-	store         *Store
-	hub           *Hub
-	bark          *BarkNotifier
-	limiter       *rateLimiter
-	signalLimiter *rateLimiter
-	uploadSem     chan struct{}
-	indexHTML     []byte
-	staticSub     fs.FS
-	staticFS      http.Handler
+	store     *Store
+	hub       *Hub
+	bark      *BarkNotifier
+	limiter   *rateLimiter
+	uploadSem chan struct{}
+	indexHTML []byte
+	staticSub fs.FS
+	staticFS  http.Handler
 }
 
 func NewServer(store *Store, hub *Hub) (*Server, error) {
@@ -104,15 +103,14 @@ func NewServerWithBark(store *Store, hub *Hub, bark *BarkNotifier) (*Server, err
 		store.SetBark(bark)
 	}
 	return &Server{
-		store:         store,
-		hub:           hub,
-		bark:          bark,
-		limiter:       newRateLimiter(),
-		signalLimiter: newRateLimiter(),
-		uploadSem:     make(chan struct{}, 4),
-		indexHTML:     indexHTML,
-		staticSub:     sub,
-		staticFS:      http.FileServer(http.FS(sub)),
+		store:     store,
+		hub:       hub,
+		bark:      bark,
+		limiter:   newRateLimiter(),
+		uploadSem: make(chan struct{}, 4),
+		indexHTML: indexHTML,
+		staticSub: sub,
+		staticFS:  http.FileServer(http.FS(sub)),
 	}, nil
 }
 
@@ -126,12 +124,12 @@ func (srv *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/rooms/{roomId}", srv.handleGetRoom)
 	mux.HandleFunc("POST /api/rooms/{roomId}/text", srv.handleAddText)
 	mux.HandleFunc("POST /api/rooms/{roomId}/images", srv.handleAddImages)
+	mux.HandleFunc("POST /api/rooms/{roomId}/files", srv.handleAddFiles)
 	mux.HandleFunc("GET /api/rooms/{roomId}/files/{msgId}", srv.handleGetFile)
 	mux.HandleFunc("DELETE /api/rooms/{roomId}/messages/{msgId}", srv.handleDeleteMessage)
 	mux.HandleFunc("DELETE /api/rooms/{roomId}", srv.handleClearRoom)
 	mux.HandleFunc("POST /api/rooms/{roomId}/settings", srv.handleRoomSettings)
 	mux.HandleFunc("POST /api/rooms/{roomId}/rename", srv.handleRenamePeer)
-	mux.HandleFunc("POST /api/rooms/{roomId}/signal", srv.handleSignal)
 	mux.HandleFunc("GET /api/rooms/{roomId}/events", srv.handleEvents)
 
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -296,8 +294,104 @@ func (srv *Server) handleAddImages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"messages":  uploaded,
-		"expiresAt": lastExpiresAt,
+		"messages":   uploaded,
+		"expiresAt":  lastExpiresAt,
+		"serverTime": time.Now().UnixMilli(),
+	})
+}
+
+func (srv *Server) handleAddFiles(w http.ResponseWriter, r *http.Request) {
+	if !srv.limiter.Allow(clientIP(r)) {
+		writeError(w, http.StatusTooManyRequests, "操作太频繁，请稍后再试")
+		return
+	}
+	// Cap concurrent uploads to protect 1GB VPS RAM & disk I/O
+	select {
+	case srv.uploadSem <- struct{}{}:
+		defer func() { <-srv.uploadSem }()
+	case <-r.Context().Done():
+		return
+	}
+
+	roomID := r.PathValue("roomId")
+	maxBody := srv.store.cfg.MaxFileBytes + (5 << 20)
+	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+
+	mr, err := r.MultipartReader()
+	if err != nil {
+		log.Printf("[file-upload] room=%s multipart reader failed: %v", roomID, err)
+		writeError(w, http.StatusBadRequest, "请求格式错误，请使用 multipart/form-data 上传文件")
+		return
+	}
+
+	clientID := r.URL.Query().Get("clientId")
+	senderName := r.URL.Query().Get("senderName")
+	var uploaded []Message
+	var lastExpiresAt int64
+
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				writeError(w, http.StatusRequestEntityTooLarge, "上传文件超过大小限制（单文件最大 100MB）")
+				return
+			}
+			log.Printf("[file-upload] room=%s next part failed: %v", roomID, err)
+			writeError(w, http.StatusBadRequest, "读取上传数据失败")
+			return
+		}
+
+		formName := part.FormName()
+		if formName == "clientId" {
+			b, _ := io.ReadAll(io.LimitReader(part, 128))
+			clientID = string(b)
+			_ = part.Close()
+			continue
+		}
+		if formName == "senderName" {
+			b, _ := io.ReadAll(io.LimitReader(part, 128))
+			senderName = string(b)
+			_ = part.Close()
+			continue
+		}
+		if formName != "file" && formName != "files" {
+			_ = part.Close()
+			continue
+		}
+
+		fileName := part.FileName()
+		msg, expiresAt, addErr := srv.store.AddFile(roomID, clientID, senderName, fileName, part)
+		_ = part.Close()
+		if addErr != nil {
+			log.Printf("[file-upload] room=%s file=%q rejected: %v", roomID, fileName, addErr)
+			status := http.StatusBadRequest
+			var maxBytesErr *http.MaxBytesError
+			if errors.Is(addErr, errFileTooLarge) || errors.As(addErr, &maxBytesErr) {
+				status = http.StatusRequestEntityTooLarge
+				writeError(w, status, errFileTooLarge.Error())
+				return
+			}
+			writeError(w, status, addErr.Error())
+			return
+		}
+		log.Printf("[file-upload] room=%s file=%q size=%d ok id=%s", roomID, msg.FileName, msg.Size, msg.ID)
+		uploaded = append(uploaded, msg)
+		lastExpiresAt = expiresAt
+	}
+
+	if len(uploaded) == 0 {
+		writeError(w, http.StatusBadRequest, "请选择要上传的文件")
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"messages":   uploaded,
+		"expiresAt":  lastExpiresAt,
+		"serverTime": time.Now().UnixMilli(),
 	})
 }
 
@@ -317,8 +411,12 @@ func (srv *Server) handleGetFile(w http.ResponseWriter, r *http.Request) {
 	roomID := r.PathValue("roomId")
 	msgID := r.PathValue("msgId")
 
-	filePath, fileName, mimeType, err := srv.store.GetImageFile(roomID, msgID)
+	filePath, fileName, mimeType, msgType, err := srv.store.GetStoredFile(roomID, msgID)
 	if err != nil {
+		if errors.Is(err, errFileExpired) {
+			writeError(w, http.StatusGone, err.Error())
+			return
+		}
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
@@ -336,14 +434,26 @@ func (srv *Server) handleGetFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", mimeType)
-	w.Header().Set("Cache-Control", "private, max-age=7200")
-	if r.URL.Query().Get("download") == "1" {
+	if msgType == "file" {
+		// Force attachment download & sandbox CSP to prevent XSS from arbitrary uploaded files (HTML/SVG/JS)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 		cd := mime.FormatMediaType("attachment", map[string]string{"filename": fileName})
 		if cd == "" {
-			cd = fmt.Sprintf(`attachment; filename="image"; filename*=UTF-8''%s`, url.PathEscape(fileName))
+			cd = fmt.Sprintf(`attachment; filename="file"; filename*=UTF-8''%s`, url.PathEscape(fileName))
 		}
 		w.Header().Set("Content-Disposition", cd)
+	} else {
+		w.Header().Set("Content-Type", mimeType)
+		w.Header().Set("Cache-Control", "private, max-age=7200")
+		if r.URL.Query().Get("download") == "1" {
+			cd := mime.FormatMediaType("attachment", map[string]string{"filename": fileName})
+			if cd == "" {
+				cd = fmt.Sprintf(`attachment; filename="image"; filename*=UTF-8''%s`, url.PathEscape(fileName))
+			}
+			w.Header().Set("Content-Disposition", cd)
+		}
 	}
 	// Wrap *os.File in plainReadSeeker to bypass sendfile(2), avoiding truncation in sandboxed/overlay environments
 	http.ServeContent(w, r, fileName, fi.ModTime(), plainReadSeeker{rs: f})
@@ -450,51 +560,6 @@ func (srv *Server) handleRenamePeer(w http.ResponseWriter, r *http.Request) {
 		"name":      actor.Name,
 		"peerInfos": peerInfos,
 	})
-}
-
-func (srv *Server) handleSignal(w http.ResponseWriter, r *http.Request) {
-	if !srv.signalLimiter.AllowWithLimit(clientIP(r), 20.0, 120.0) {
-		writeError(w, http.StatusTooManyRequests, "信令请求过于频繁")
-		return
-	}
-	roomID, err := normalizeRoomID(r.PathValue("roomId"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
-
-	var req struct {
-		From string          `json:"from"`
-		To   string          `json:"to"`
-		Type string          `json:"type"`
-		Data json.RawMessage `json:"data"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "信令格式错误")
-		return
-	}
-	req.From = sanitizeClientID(req.From)
-	req.To = sanitizeClientID(req.To)
-	if req.From == "" || req.To == "" || req.Type == "" {
-		writeError(w, http.StatusBadRequest, "缺少必要信令字段")
-		return
-	}
-	switch req.Type {
-	case "offer", "answer", "ice":
-	default:
-		writeError(w, http.StatusBadRequest, "不支持的信令类型")
-		return
-	}
-
-	key := roomKeyFor(roomID)
-	delivered := srv.hub.SendToPeer(key, req.To, "signal", map[string]any{
-		"from": req.From,
-		"to":   req.To,
-		"type": req.Type,
-		"data": req.Data,
-	})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "delivered": delivered})
 }
 
 func (srv *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
@@ -641,14 +706,18 @@ func main() {
 	addr := envString("ADDR", ":9444")
 	dataDir := envString("DATA_DIR", "./data")
 	ttlSec := envInt64("ROOM_TTL_SECONDS", int64(defaultRoomTTL.Seconds()))
+	fileTTLSec := envInt64("FILE_TTL_SECONDS", int64(defaultFileTTL.Seconds()))
 	maxImg := envInt64("MAX_IMAGE_BYTES", defaultMaxImageBytes)
+	maxFile := envInt64("MAX_FILE_BYTES", defaultMaxFileBytes)
 	maxTotal := envInt64("MAX_TOTAL_BYTES", defaultMaxTotalBytes)
 
 	hub := NewHub()
 	store, err := NewStore(StoreConfig{
 		DataDir:       dataDir,
 		RoomTTL:       time.Duration(ttlSec) * time.Second,
+		FileTTL:       time.Duration(fileTTLSec) * time.Second,
 		MaxImageBytes: maxImg,
+		MaxFileBytes:  maxFile,
 		MaxTotalBytes: maxTotal,
 	}, hub)
 	if err != nil {
@@ -671,16 +740,19 @@ func main() {
 		log.Fatalf("init server failed: %v", err)
 	}
 
-	// Background cleanup loop for expired rooms
+	// Background cleanup loop for expired files (5s cadence) and expired rooms
 	stopCleanup := make(chan struct{})
 	go func() {
-		ticker := time.NewTicker(30 * time.Second)
+		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ticker.C:
-				if n := store.CleanupExpired(); n > 0 {
-					log.Printf("cleaned up %d expired room(s)", n)
+				if nf := store.CleanupExpiredFiles(); nf > 0 {
+					log.Printf("expired and deleted %d cloud file(s)", nf)
+				}
+				if nr := store.CleanupExpired(); nr > 0 {
+					log.Printf("cleaned up %d expired room(s)", nr)
 				}
 			case <-stopCleanup:
 				return
@@ -695,7 +767,8 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("RoomDrop listening on %s (data=%s, ttl=%ds)", addr, dataDir, ttlSec)
+		log.Printf("RoomDrop listening on %s (data=%s, room_ttl=%ds, file_ttl=%ds, max_file=%dMB)",
+			addr, dataDir, ttlSec, fileTTLSec, maxFile/(1<<20))
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("server failed: %v", err)
 		}

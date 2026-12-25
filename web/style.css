@@ -405,16 +405,6 @@ body.in-room {
   flex-shrink: 0;
 }
 
-.mode-badge.p2p {
-  background: #dcfce7;
-  color: #15803d;
-}
-
-.mode-badge.connecting {
-  background: #fef3c7;
-  color: #b45309;
-}
-
 .mode-badge.relay {
   background: #f1f5f9;
   color: #475569;
@@ -755,6 +745,60 @@ body.in-room {
   font-size: 12px;
   color: var(--text-secondary);
   margin-top: 2px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.msg-file-ttl {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #ecfdf5;
+  color: #047857;
+  font-weight: 500;
+}
+
+.msg-file-ttl.soon {
+  background: #fffbeb;
+  color: #b45309;
+}
+
+.msg-file-ttl.expired {
+  background: #fef2f2;
+  color: #dc2626;
+  font-weight: 600;
+}
+
+.msg-file-card.expired .msg-file-ext {
+  background: #e2e8f0;
+  color: #64748b;
+}
+
+.msg-file-card.expired .msg-file-name {
+  color: var(--text-secondary);
+  text-decoration: line-through;
+}
+
+.expired-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #dc2626;
+  font-size: 11.5px;
+  font-weight: 600;
+  user-select: none;
+  flex-shrink: 0;
 }
 
 .msg-footer {
@@ -785,11 +829,6 @@ body.in-room {
   border-radius: 4px;
   font-weight: 600;
   flex-shrink: 0;
-}
-
-.via-tag.p2p {
-  background: #dcfce7;
-  color: #15803d;
 }
 
 .via-tag.relay {
@@ -915,14 +954,6 @@ body.in-room {
   transition: width 0.12s linear;
 }
 
-.rx-bar {
-  background: #f8fafc;
-}
-
-.rx-fill {
-  background: #0284c7;
-}
-
 /* Composer */
 .composer {
   display: flex;
@@ -957,17 +988,6 @@ body.in-room {
   border-color: var(--primary);
   color: var(--primary);
   background: #e7f8ef;
-}
-
-.composer-icon-btn.locked {
-  opacity: 0.42;
-  cursor: not-allowed;
-}
-
-.composer-icon-btn.locked:hover {
-  border-color: var(--border);
-  color: var(--text);
-  background: var(--surface-muted);
 }
 
 .composer textarea {
@@ -1321,11 +1341,6 @@ body.in-room {
   border-radius: 999px;
   font-weight: 600;
   flex-shrink: 0;
-}
-
-.peer-conn-tag.p2p {
-  background: #dcfce7;
-  color: #15803d;
 }
 
 .peer-conn-tag.relay {

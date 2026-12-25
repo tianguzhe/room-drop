@@ -1,6 +1,8 @@
 services:
   roomdrop:
-    build: .
+    image: ghcr.io/tianguzhe/room-drop:latest
+    # 本地开发如需从源码构建，取消下一行注释：
+    # build: .
     container_name: roomdrop
     restart: unless-stopped
     ports:
@@ -11,7 +13,9 @@ services:
       - ADDR=:9444
       - DATA_DIR=/app/data
       - ROOM_TTL_SECONDS=7200
+      - FILE_TTL_SECONDS=600
       - MAX_IMAGE_BYTES=20971520
+      - MAX_FILE_BYTES=104857600
       - MAX_TOTAL_BYTES=2147483648
       - PUBLIC_BASE_URL=https://send.example.com
       - BARK_GROUP=RoomDrop
