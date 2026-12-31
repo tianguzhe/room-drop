@@ -75,15 +75,21 @@ func (rl *rateLimiter) AllowWithLimit(ip string, ratePerSec, burst float64) bool
 	return true
 }
 
+const defaultJoinNotifyCooldown = 5 * time.Minute
+
 type Server struct {
-	store     *Store
-	hub       *Hub
-	bark      *BarkNotifier
-	limiter   *rateLimiter
-	uploadSem chan struct{}
-	indexHTML []byte
-	staticSub fs.FS
-	staticFS  http.Handler
+	store              *Store
+	devices            *DeviceStore
+	hub                *Hub
+	bark               *BarkNotifier
+	limiter            *rateLimiter
+	uploadSem          chan struct{}
+	joinNotifyMu       sync.Mutex
+	joinNotifyAt       map[string]time.Time
+	joinNotifyCooldown time.Duration
+	indexHTML          []byte
+	staticSub          fs.FS
+	staticFS           http.Handler
 }
 
 func NewServer(store *Store, hub *Hub) (*Server, error) {
@@ -99,19 +105,56 @@ func NewServerWithBark(store *Store, hub *Hub, bark *BarkNotifier) (*Server, err
 	if err != nil {
 		return nil, err
 	}
+	devices, err := NewDeviceStore(store.cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
 	if bark != nil {
 		store.SetBark(bark)
 	}
 	return &Server{
-		store:     store,
-		hub:       hub,
-		bark:      bark,
-		limiter:   newRateLimiter(),
-		uploadSem: make(chan struct{}, 4),
-		indexHTML: indexHTML,
-		staticSub: sub,
-		staticFS:  http.FileServer(http.FS(sub)),
+		store:              store,
+		devices:            devices,
+		hub:                hub,
+		bark:               bark,
+		limiter:            newRateLimiter(),
+		uploadSem:          make(chan struct{}, 4),
+		joinNotifyAt:       make(map[string]time.Time),
+		joinNotifyCooldown: defaultJoinNotifyCooldown,
+		indexHTML:          indexHTML,
+		staticSub:          sub,
+		staticFS:           http.FileServer(http.FS(sub)),
 	}, nil
+}
+
+// shouldNotifyJoin suppresses repeated Bark "join" pushes when the same browser
+// fingerprint reconnects to the same room within the cooldown window.
+func (srv *Server) shouldNotifyJoin(roomKey, identity string) bool {
+	if identity == "" {
+		return true
+	}
+	now := time.Now()
+	cooldown := srv.joinNotifyCooldown
+	if cooldown <= 0 {
+		return true
+	}
+	key := roomKey + "|" + identity
+
+	srv.joinNotifyMu.Lock()
+	defer srv.joinNotifyMu.Unlock()
+
+	if len(srv.joinNotifyAt) > 500 {
+		for k, ts := range srv.joinNotifyAt {
+			if now.Sub(ts) >= cooldown {
+				delete(srv.joinNotifyAt, k)
+			}
+		}
+	}
+	if last, ok := srv.joinNotifyAt[key]; ok && now.Sub(last) < cooldown {
+		return false
+	}
+	srv.joinNotifyAt[key] = now
+	return true
 }
 
 func (srv *Server) Handler() http.Handler {
@@ -119,6 +162,16 @@ func (srv *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("GET /robots.txt", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("User-agent: *\nDisallow: /\n"))
+	})
+	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("GET /api/qr", srv.handleQR)
 	mux.HandleFunc("GET /api/rooms/{roomId}", srv.handleGetRoom)
@@ -163,6 +216,7 @@ func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -455,6 +509,9 @@ func (srv *Server) handleGetFile(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Disposition", cd)
 		}
 	}
+	if msgType == "file" || r.URL.Query().Get("download") == "1" {
+		log.Printf("[download] room=%s id=%s type=%s file=%q ip=%s", roomID, msgID, msgType, fileName, clientIP(r))
+	}
 	// Wrap *os.File in plainReadSeeker to bypass sendfile(2), avoiding truncation in sandboxed/overlay environments
 	http.ServeContent(w, r, fileName, fi.ModTime(), plainReadSeeker{rs: f})
 }
@@ -487,6 +544,7 @@ func (srv *Server) handleClearRoom(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	log.Printf("[clear] room=%s ip=%s", roomID, clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -510,6 +568,7 @@ func (srv *Server) handleRoomSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	log.Printf("[settings] room=%s syncHistory=%v ip=%s", roomID, enabled, clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
 		"syncHistory": enabled,
@@ -529,23 +588,35 @@ func (srv *Server) handleRenamePeer(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
 
 	var req struct {
-		PeerID string `json:"peerId"`
-		Name   string `json:"name"`
+		PeerID      string `json:"peerId"`
+		Fingerprint string `json:"fingerprint"`
+		Name        string `json:"name"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
 	peerID := sanitizeClientID(req.PeerID)
+	fp := sanitizeFingerprint(req.Fingerprint)
 	name := sanitizeOptionalName(req.Name)
-	if peerID == "" {
-		writeError(w, http.StatusBadRequest, "缺少 peerId")
+	if peerID == "" && fp == "" {
+		writeError(w, http.StatusBadRequest, "缺少 peerId 或 fingerprint")
 		return
 	}
 
 	key := roomKeyFor(roomID)
-	peers, peerInfos, actor, ok := srv.hub.UpdatePeerName(key, peerID, name)
+	peers, peerInfos, actor, ok := srv.hub.UpdatePeerName(key, peerID, fp, name)
 	if ok {
+		targetFP := actor.Fingerprint
+		if targetFP == "" {
+			targetFP = fp
+		}
+		if srv.devices != nil && targetFP != "" {
+			if _, err := srv.devices.SetAlias(targetFP, name, actor.Device); err != nil {
+				log.Printf("[devices] persist alias failed: %v", err)
+			}
+		}
+		log.Printf("[rename] room=%s target=%q fp=%s ip=%s", roomID, actor.Name, shortFingerprintTag(targetFP), clientIP(r))
 		srv.hub.Broadcast(key, "presence", map[string]any{
 			"online":    len(peers),
 			"peers":     peers,
@@ -555,10 +626,11 @@ func (srv *Server) handleRenamePeer(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":        true,
-		"updated":   ok,
-		"name":      actor.Name,
-		"peerInfos": peerInfos,
+		"ok":          true,
+		"updated":     ok,
+		"name":        actor.Name,
+		"fingerprint": actor.Fingerprint,
+		"peerInfos":   peerInfos,
 	})
 }
 
@@ -578,23 +650,48 @@ func (srv *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if peerID == "" {
 		peerID = "p-" + newID()[:12]
 	}
+	fp := sanitizeFingerprint(r.URL.Query().Get("fp"))
 	device := sanitizeDeviceLabel(r.URL.Query().Get("device"))
 	name := sanitizeOptionalName(r.URL.Query().Get("name"))
+
+	// Resolve alias via server-side fingerprint cache so incognito / cleared browsers keep their name.
+	if srv.devices != nil && fp != "" {
+		if rec, found := srv.devices.Touch(fp, device); found && rec.Alias != "" {
+			// Server alias is authoritative once cached; explicit renames go through POST /rename.
+			name = rec.Alias
+		} else if name != "" && name != device {
+			// Backfill server cache from client's existing local custom name.
+			if _, err := srv.devices.SetAlias(fp, name, device); err != nil {
+				log.Printf("[devices] backfill alias failed: %v", err)
+			}
+		}
+	}
 	if name == "" {
 		name = device
 	}
 
 	key := roomKeyFor(roomID)
 	wasEmpty := srv.hub.OnlineCount(key) == 0 && !srv.store.RoomExists(roomID)
-	actor := PeerInfo{ID: peerID, Name: name, Device: device}
-	client, peers, peerInfos := srv.hub.Subscribe(key, peerID, name, device)
+	actor := PeerInfo{ID: peerID, Fingerprint: fp, Name: name, Device: device}
+	client, peers, peerInfos := srv.hub.Subscribe(key, peerID, fp, name, device)
+	ip := clientIP(r)
+	log.Printf("[join] room=%s device=%q fp=%s ip=%s online=%d", roomID, name, shortFingerprintTag(fp), ip, len(peers))
 	if srv.bark != nil {
-		ip := clientIP(r)
+		displayDevice := name
+		if tag := shortFingerprintTag(fp); tag != "" && name == device {
+			displayDevice = fmt.Sprintf("%s (%s)", name, tag)
+		}
+		notifyIdentity := fp
+		if notifyIdentity == "" {
+			notifyIdentity = peerID
+		}
 		if wasEmpty {
-			body := fmt.Sprintf("房间：%s\n设备：%s\n来源 IP：%s", roomID, name, ip)
+			// Record initial join so an immediate reconnect of the creator also respects cooldown.
+			_ = srv.shouldNotifyJoin(key, notifyIdentity)
+			body := fmt.Sprintf("房间：%s\n设备：%s\n来源 IP：%s", roomID, displayDevice, ip)
 			srv.bark.Notify("create", "RoomDrop · 新建房间", body, roomID)
-		} else if len(peers) >= 2 {
-			body := fmt.Sprintf("房间：%s\n新设备：%s\n当前在线：%d 台\n来源 IP：%s", roomID, name, len(peers), ip)
+		} else if len(peers) >= 2 && srv.shouldNotifyJoin(key, notifyIdentity) {
+			body := fmt.Sprintf("房间：%s\n新设备：%s\n当前在线：%d 台\n来源 IP：%s", roomID, displayDevice, len(peers), ip)
 			srv.bark.Notify("join", "RoomDrop · 新设备加入", body, roomID)
 		}
 	}

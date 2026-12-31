@@ -7,9 +7,10 @@ import (
 )
 
 type PeerInfo struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Device string `json:"device"`
+	ID          string `json:"id"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	Name        string `json:"name"`
+	Device      string `json:"device"`
 }
 
 type sseEvent struct {
@@ -18,10 +19,11 @@ type sseEvent struct {
 }
 
 type sseClient struct {
-	peerID string
-	name   string
-	device string
-	ch     chan sseEvent
+	peerID      string
+	fingerprint string
+	name        string
+	device      string
+	ch          chan sseEvent
 }
 
 type Hub struct {
@@ -35,15 +37,16 @@ func NewHub() *Hub {
 	}
 }
 
-func (h *Hub) Subscribe(roomKey, peerID, name, device string) (*sseClient, []string, []PeerInfo) {
+func (h *Hub) Subscribe(roomKey, peerID, fingerprint, name, device string) (*sseClient, []string, []PeerInfo) {
 	if name == "" {
 		name = device
 	}
 	c := &sseClient{
-		peerID: peerID,
-		name:   name,
-		device: device,
-		ch:     make(chan sseEvent, 128),
+		peerID:      peerID,
+		fingerprint: fingerprint,
+		name:        name,
+		device:      device,
+		ch:          make(chan sseEvent, 128),
 	}
 	h.mu.Lock()
 	if h.rooms[roomKey] == nil {
@@ -55,25 +58,41 @@ func (h *Hub) Subscribe(roomKey, peerID, name, device string) (*sseClient, []str
 	return c, peers, infos
 }
 
-func (h *Hub) UpdatePeerName(roomKey, peerID, name string) ([]string, []PeerInfo, PeerInfo, bool) {
+func (h *Hub) UpdatePeerName(roomKey, peerID, fingerprint, name string) ([]string, []PeerInfo, PeerInfo, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	subs, ok := h.rooms[roomKey]
 	if !ok {
 		return []string{}, []PeerInfo{}, PeerInfo{}, false
 	}
+
+	// If peerID is supplied, discover its fingerprint so sibling tabs with the same fingerprint update too.
+	targetFP := fingerprint
+	if targetFP == "" && peerID != "" {
+		for c := range subs {
+			if c.peerID == peerID && c.fingerprint != "" {
+				targetFP = c.fingerprint
+				break
+			}
+		}
+	}
+
 	var actor PeerInfo
 	found := false
 	for c := range subs {
-		if c.peerID == peerID {
-			if name == "" {
-				c.name = c.device
-			} else {
-				c.name = name
-			}
-			actor = PeerInfo{ID: c.peerID, Name: c.name, Device: c.device}
-			found = true
+		matched := (peerID != "" && c.peerID == peerID) || (targetFP != "" && c.fingerprint == targetFP)
+		if !matched {
+			continue
 		}
+		if name == "" {
+			c.name = c.device
+		} else {
+			c.name = name
+		}
+		if !found || (peerID != "" && c.peerID == peerID) {
+			actor = PeerInfo{ID: c.peerID, Fingerprint: c.fingerprint, Name: c.name, Device: c.device}
+		}
+		found = true
 	}
 	if !found {
 		return []string{}, []PeerInfo{}, PeerInfo{}, false
@@ -86,7 +105,7 @@ func (h *Hub) Unsubscribe(roomKey string, c *sseClient) ([]string, []PeerInfo, P
 	h.mu.Lock()
 	var peers []string
 	var infos []PeerInfo
-	actor := PeerInfo{ID: c.peerID, Name: c.name, Device: c.device}
+	actor := PeerInfo{ID: c.peerID, Fingerprint: c.fingerprint, Name: c.name, Device: c.device}
 	if subs, ok := h.rooms[roomKey]; ok {
 		delete(subs, c)
 		if len(subs) == 0 {
@@ -134,7 +153,7 @@ func (h *Hub) peersLocked(roomKey string) ([]string, []PeerInfo) {
 			if name == "" {
 				name = c.device
 			}
-			byID[c.peerID] = PeerInfo{ID: c.peerID, Name: name, Device: c.device}
+			byID[c.peerID] = PeerInfo{ID: c.peerID, Fingerprint: c.fingerprint, Name: name, Device: c.device}
 		}
 	}
 	ids := make([]string, 0, len(byID))

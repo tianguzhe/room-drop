@@ -1219,11 +1219,34 @@ body.in-room {
   margin-bottom: 14px;
 }
 
+.nickname-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
 .nickname-label {
   display: block;
   font-size: 12px;
   color: var(--text-secondary);
-  margin-bottom: 8px;
+  margin: 0;
+}
+
+.fp-badge {
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: #475569;
+  background: #e2e8f0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.fp-badge:empty {
+  display: none;
 }
 
 .nickname-form {
@@ -1264,12 +1287,64 @@ body.in-room {
 
 .peer-item {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   padding: 9px 10px;
   border-radius: 11px;
   border: 1px solid var(--border);
   background: #fff;
+}
+
+.peer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.peer-remark-btn {
+  padding: 3px 8px;
+  font-size: 11.5px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.peer-remark-btn:hover {
+  background: #e2e8f0;
+  color: var(--text);
+  border-color: #cbd5e1;
+}
+
+.peer-remark-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+
+.peer-remark-input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 9px;
+  font-size: 14px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface-muted);
+  color: var(--text);
+  outline: none;
+}
+
+.peer-remark-input:focus {
+  background: #fff;
+  border-color: var(--primary);
 }
 
 .peer-item.self {

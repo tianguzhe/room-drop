@@ -3,9 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="robots" content="noindex, nofollow" />
   <meta name="theme-color" content="#ffffff" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23059669'/%3E%3Cpath d='M16 7v12M11 12l5-5 5 5M8 21v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3' fill='none' stroke='%23fff' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <title>RoomDrop · 跨网文字图片文件快传</title>
-  <link rel="stylesheet" href="/static/style.css?v=14" />
+  <link rel="stylesheet" href="/static/style.css?v=15" />
 </head>
 <body>
   <!-- Toast -->
@@ -79,7 +81,7 @@
             <span id="modeBadge" class="mode-badge relay">☁️ 云端中继</span>
           </div>
           <div class="room-status-row">
-            <button id="onlineBtn" type="button" class="online-pill" title="查看在线设备 / 修改本房间昵称">
+            <button id="onlineBtn" type="button" class="online-pill" title="查看在线设备 / 管理设备备注">
               <span id="connDot" class="conn-dot"></span>
               <span id="onlineText">连接中</span>
               <span class="online-caret" aria-hidden="true">▾</span>
@@ -213,9 +215,12 @@
       </div>
 
       <div class="nickname-section">
-        <label class="nickname-label" for="nicknameInput">我在本房间的名字（自动保存）</label>
+        <div class="nickname-header">
+          <label class="nickname-label" for="nicknameInput">本机设备名称（按指纹全局记住）</label>
+          <span id="selfFingerprintBadge" class="fp-badge"></span>
+        </div>
         <form id="nicknameForm" class="nickname-form">
-          <input id="nicknameInput" type="text" maxlength="24" autocomplete="off" placeholder="例如：办公电脑 / 我的手机" />
+          <input id="nicknameInput" type="text" maxlength="24" autocomplete="off" placeholder="例如：办公 Mac / 我的手机" />
           <button type="submit" class="btn btn-primary btn-sm">保存</button>
         </form>
       </div>
@@ -255,6 +260,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=14"></script>
+  <script src="/static/app.js?v=15"></script>
 </body>
 </html>

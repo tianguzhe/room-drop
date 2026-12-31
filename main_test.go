@@ -783,3 +783,253 @@ func TestRoomHistorySyncPrivacy(t *testing.T) {
 		t.Fatalf("expected 1 message after enabling syncHistory, got %+v", snap)
 	}
 }
+
+func readSSEInitSnapshot(t *testing.T, r *bufio.Reader) RoomSnapshot {
+	t.Helper()
+	var eventName string
+	for i := 0; i < 40; i++ {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read sse line: %v", err)
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if strings.HasPrefix(line, "event: ") {
+			eventName = strings.TrimPrefix(line, "event: ")
+			continue
+		}
+		if eventName == "init" && strings.HasPrefix(line, "data: ") {
+			var snap RoomSnapshot
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &snap); err != nil {
+				t.Fatalf("unmarshal init snapshot: %v", err)
+			}
+			return snap
+		}
+	}
+	t.Fatalf("did not receive init snapshot")
+	return RoomSnapshot{}
+}
+
+func TestDeviceFingerprintCacheAndRemark(t *testing.T) {
+	dataDir := t.TempDir()
+	fp := "a4f29c81e03b7d12"
+
+	newServerAt := func() http.Handler {
+		hub := NewHub()
+		store, err := NewStore(StoreConfig{
+			DataDir:       dataDir,
+			RoomTTL:       2 * time.Hour,
+			MaxImageBytes: 20 << 20,
+			MaxTotalBytes: 2 << 30,
+		}, hub)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		srv, err := NewServer(store, hub)
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		return srv.Handler()
+	}
+
+	// 1. Connect peer with fingerprint and default device name
+	h1 := newServerAt()
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 5*time.Second)
+	pr1, pw1 := io.Pipe()
+	prw1 := &pipeResponseWriter{header: make(http.Header), pw: pw1}
+	sse1 := httptest.NewRequest(
+		http.MethodGet,
+		"/api/rooms/fp1/events?peerId=p-tab1&fp="+fp+"&device="+url.QueryEscape("Mac · Chrome")+"&name="+url.QueryEscape("Mac · Chrome"),
+		nil,
+	).WithContext(ctx1)
+	go func() {
+		h1.ServeHTTP(prw1, sse1)
+		_ = pw1.Close()
+	}()
+
+	snap1 := readSSEInitSnapshot(t, bufio.NewReader(pr1))
+	if len(snap1.PeerInfos) != 1 || snap1.PeerInfos[0].Fingerprint != fp || snap1.PeerInfos[0].Name != "Mac · Chrome" {
+		t.Fatalf("unexpected initial peerInfos: %+v", snap1.PeerInfos)
+	}
+
+	// 2. Another device remarks this peer -> persisted to devices.json
+	renReq := httptest.NewRequest(
+		http.MethodPost,
+		"/api/rooms/fp1/rename",
+		strings.NewReader(`{"peerId":"p-tab1","fingerprint":"`+fp+`","name":"公司 Mac"}`),
+	)
+	renReq.Header.Set("Content-Type", "application/json")
+	renRec := httptest.NewRecorder()
+	h1.ServeHTTP(renRec, renReq)
+	if renRec.Code != http.StatusOK {
+		t.Fatalf("rename status = %d: %s", renRec.Code, renRec.Body.String())
+	}
+
+	// Unconnected peer rename should NOT write unknown fingerprints to devices.json
+	badRen := httptest.NewRequest(
+		http.MethodPost,
+		"/api/rooms/fp1/rename",
+		strings.NewReader(`{"peerId":"p-ghost","fingerprint":"deadbeef12345678","name":"ghost"}`),
+	)
+	badRen.Header.Set("Content-Type", "application/json")
+	badRec := httptest.NewRecorder()
+	h1.ServeHTTP(badRec, badRen)
+	if badRec.Code != http.StatusOK {
+		t.Fatalf("ghost rename status = %d", badRec.Code)
+	}
+
+	cancel1()
+	_, _ = io.Copy(io.Discard, pr1)
+
+	rawDevices, err := os.ReadFile(filepath.Join(dataDir, "devices.json"))
+	if err != nil {
+		t.Fatalf("read devices.json: %v", err)
+	}
+	if !strings.Contains(string(rawDevices), "公司 Mac") || strings.Contains(string(rawDevices), "deadbeef12345678") {
+		t.Fatalf("unexpected devices.json contents: %s", string(rawDevices))
+	}
+
+	// 3. Restart server & reconnect from incognito (empty name, same fingerprint) -> auto-resolves "公司 Mac"
+	h2 := newServerAt()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	pr2, pw2 := io.Pipe()
+	prw2 := &pipeResponseWriter{header: make(http.Header), pw: pw2}
+	sse2 := httptest.NewRequest(
+		http.MethodGet,
+		"/api/rooms/fp2/events?peerId=p-incognito&fp="+fp+"&device="+url.QueryEscape("Mac · Chrome"),
+		nil,
+	).WithContext(ctx2)
+	go func() {
+		h2.ServeHTTP(prw2, sse2)
+		_ = pw2.Close()
+	}()
+
+	snap2 := readSSEInitSnapshot(t, bufio.NewReader(pr2))
+	if len(snap2.PeerInfos) != 1 || snap2.PeerInfos[0].Name != "公司 Mac" {
+		t.Fatalf("expected server-cached alias '公司 Mac' in incognito, got %+v", snap2.PeerInfos)
+	}
+
+	// 4. Clearing alias removes cached entry and restores default device label
+	clrReq := httptest.NewRequest(
+		http.MethodPost,
+		"/api/rooms/fp2/rename",
+		strings.NewReader(`{"peerId":"p-incognito","fingerprint":"`+fp+`","name":""}`),
+	)
+	clrReq.Header.Set("Content-Type", "application/json")
+	clrRec := httptest.NewRecorder()
+	h2.ServeHTTP(clrRec, clrReq)
+	if clrRec.Code != http.StatusOK {
+		t.Fatalf("clear rename status = %d: %s", clrRec.Code, clrRec.Body.String())
+	}
+	var clrBody struct {
+		Name string `json:"name"`
+	}
+	_ = json.NewDecoder(clrRec.Body).Decode(&clrBody)
+	if clrBody.Name != "Mac · Chrome" {
+		t.Fatalf("expected cleared name to revert to 'Mac · Chrome', got %q", clrBody.Name)
+	}
+
+	rawAfter, err := os.ReadFile(filepath.Join(dataDir, "devices.json"))
+	if err != nil {
+		t.Fatalf("read devices.json after clear: %v", err)
+	}
+	if strings.Contains(string(rawAfter), fp) {
+		t.Fatalf("expected cleared fingerprint to be removed from devices.json, got %s", string(rawAfter))
+	}
+}
+
+func TestRobotsFaviconAndBarkJoinDebounce(t *testing.T) {
+	var mu sync.Mutex
+	var titles []string
+	mockTransport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var p barkPayload
+		if err := json.NewDecoder(r.Body).Decode(&p); err == nil {
+			mu.Lock()
+			titles = append(titles, p.Title)
+			mu.Unlock()
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"code":200}`)),
+			Header:     make(http.Header),
+		}, nil
+	})
+
+	hub := NewHub()
+	store, err := NewStore(StoreConfig{
+		DataDir:       t.TempDir(),
+		RoomTTL:       2 * time.Hour,
+		MaxImageBytes: 20 << 20,
+		MaxTotalBytes: 2 << 30,
+	}, hub)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	bark := NewBarkNotifier(BarkConfig{
+		Endpoint: "https://api.day.app/testkey",
+		Group:    "RoomDrop",
+		Events:   "create,join",
+	}, mockTransport)
+	srv, err := NewServerWithBark(store, hub, bark)
+	if err != nil {
+		t.Fatalf("NewServerWithBark: %v", err)
+	}
+	h := srv.Handler()
+
+	// 1. /robots.txt, /favicon.ico, and index.html noindex + SVG icon
+	robRec := httptest.NewRecorder()
+	h.ServeHTTP(robRec, httptest.NewRequest(http.MethodGet, "/robots.txt", nil))
+	if robRec.Code != http.StatusOK || !strings.Contains(robRec.Body.String(), "Disallow: /") {
+		t.Fatalf("unexpected /robots.txt: %d %q", robRec.Code, robRec.Body.String())
+	}
+	if robRec.Header().Get("X-Robots-Tag") != "noindex, nofollow" {
+		t.Fatalf("missing X-Robots-Tag header: %q", robRec.Header().Get("X-Robots-Tag"))
+	}
+
+	favRec := httptest.NewRecorder()
+	h.ServeHTTP(favRec, httptest.NewRequest(http.MethodGet, "/favicon.ico", nil))
+	if favRec.Code != http.StatusNoContent {
+		t.Fatalf("/favicon.ico status = %d, want 204", favRec.Code)
+	}
+
+	idxRec := httptest.NewRecorder()
+	h.ServeHTTP(idxRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if !strings.Contains(idxRec.Body.String(), `name="robots" content="noindex, nofollow"`) ||
+		!strings.Contains(idxRec.Body.String(), `image/svg+xml`) {
+		t.Fatalf("index.html missing noindex meta or inline SVG favicon")
+	}
+
+	// 2. Peer A creates room, Peer B joins once, then Peer B reconnects immediately -> second join suppressed
+	connect := func(peerID, fp string) context.CancelFunc {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		pr, pw := io.Pipe()
+		prw := &pipeResponseWriter{header: make(http.Header), pw: pw}
+		req := httptest.NewRequest(
+			http.MethodGet,
+			"/api/rooms/deb1/events?peerId="+peerID+"&fp="+fp+"&device=Mac",
+			nil,
+		).WithContext(ctx)
+		go func() {
+			h.ServeHTTP(prw, req)
+			_ = pw.Close()
+		}()
+		_ = readSSEInitSnapshot(t, bufio.NewReader(pr))
+		go func() { _, _ = io.Copy(io.Discard, pr) }()
+		return cancel
+	}
+
+	cancelA := connect("p-a1", "1111222233334444")
+	defer cancelA()
+	cancelB1 := connect("p-b1", "aaaabbbbccccdddd")
+	cancelB1()
+	// Reconnect same fingerprint with a brand-new tab peerId within cooldown
+	cancelB2 := connect("p-b2", "aaaabbbbccccdddd")
+	defer cancelB2()
+
+	bark.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	if len(titles) != 2 || titles[0] != "RoomDrop · 新建房间" || titles[1] != "RoomDrop · 新设备加入" {
+		t.Fatalf("expected exactly [create, join] with reconnect debounced, got %v", titles)
+	}
+}

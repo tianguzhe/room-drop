@@ -2,9 +2,31 @@
   const CLIENT_ID_KEY = "roomdrop_client_id";
   const RECENT_KEY = "roomdrop_recent_rooms";
   const ROOM_NAMES_KEY = "roomdrop_room_names";
+  const DEVICE_NAME_KEY = "roomdrop_device_name";
+  const DEVICE_FP_KEY = "roomdrop_device_fp";
   const MAX_RECENT = 8;
   const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
   let maxFileBytes = 99 * 1000 * 1000;
+
+  function storageGet(key) {
+    try {
+      return localStorage.getItem(key);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function storageSet(key, val) {
+    try {
+      localStorage.setItem(key, val);
+    } catch (_) {}
+  }
+
+  function storageRemove(key) {
+    try {
+      localStorage.removeItem(key);
+    } catch (_) {}
+  }
 
   function makeRandomId(prefix) {
     if (crypto.randomUUID) {
@@ -14,10 +36,10 @@
   }
 
   function getClientId() {
-    let id = localStorage.getItem(CLIENT_ID_KEY);
+    let id = storageGet(CLIENT_ID_KEY);
     if (!id) {
       id = makeRandomId("c-");
-      localStorage.setItem(CLIENT_ID_KEY, id);
+      storageSet(CLIENT_ID_KEY, id);
     }
     return id;
   }
@@ -42,9 +64,112 @@
     return browser ? `${os} · ${browser}` : os;
   }
 
+  function getWebGLSignature() {
+    try {
+      const canvas = document.createElement("canvas");
+      const gl = canvas.getContext("webgl") || canvas.getContext("experimental-webgl");
+      if (!gl) return "";
+      const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+      if (dbg) {
+        const vendor = gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) || "";
+        const renderer = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "";
+        return `${vendor}|${renderer}`;
+      }
+      return `${gl.getParameter(gl.VENDOR) || ""}|${gl.getParameter(gl.RENDERER) || ""}`;
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function getCanvasSignature() {
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = 220;
+      canvas.height = 40;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return "";
+      ctx.textBaseline = "top";
+      ctx.font = "14px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.fillStyle = "#1f2937";
+      ctx.fillRect(0, 0, 220, 40);
+      ctx.fillStyle = "#10b981";
+      ctx.fillText("RoomDrop-FP-v1 你好", 6, 8);
+      ctx.strokeStyle = "#f59e0b";
+      ctx.beginPath();
+      ctx.arc(185, 20, 11, 0, Math.PI * 1.5);
+      ctx.stroke();
+      return canvas.toDataURL();
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function fallbackHashHex(str) {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193;
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charCodeAt(i);
+      h1 ^= c;
+      h1 = Math.imul(h1, 0x01000193) >>> 0;
+      h2 ^= c + (i & 0xff);
+      h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+    }
+    return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+  }
+
+  async function computeBrowserFingerprint(deviceLabel) {
+    let tz = "";
+    try {
+      tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+    } catch (_) {}
+
+    const parts = [
+      "rd-fp-v1",
+      deviceLabel,
+      navigator.platform || "",
+      navigator.language || "",
+      String(navigator.hardwareConcurrency || 0),
+      String(navigator.deviceMemory || 0),
+      `${screen.width || 0}x${screen.height || 0}x${screen.colorDepth || 0}`,
+      String(Math.round((window.devicePixelRatio || 1) * 100)),
+      tz,
+      getWebGLSignature(),
+      getCanvasSignature(),
+    ];
+    const raw = parts.join("||");
+
+    try {
+      if (crypto && crypto.subtle && typeof TextEncoder !== "undefined") {
+        const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(raw));
+        const bytes = new Uint8Array(digest);
+        let hex = "";
+        for (let i = 0; i < 8; i++) {
+          hex += bytes[i].toString(16).padStart(2, "0");
+        }
+        return hex;
+      }
+    } catch (_) {}
+
+    return fallbackHashHex(raw);
+  }
+
   const clientId = getClientId();
   const myPeerId = makeRandomId("p-");
   const myDeviceLabel = detectDeviceLabel();
+  let myFingerprint = /^[0-9a-f]{8,64}$/i.test(storageGet(DEVICE_FP_KEY) || "")
+    ? (storageGet(DEVICE_FP_KEY) || "").toLowerCase()
+    : "";
+
+  const fingerprintReady = computeBrowserFingerprint(myDeviceLabel)
+    .then((fp) => {
+      if (fp) {
+        myFingerprint = fp;
+        storageSet(DEVICE_FP_KEY, fp);
+        updateSelfFingerprintBadge();
+      }
+      return myFingerprint;
+    })
+    .catch(() => myFingerprint);
 
   let currentRoom = "";
   let roomSyncHistory = false;
@@ -97,6 +222,7 @@
 
   const peersModal = document.getElementById("peersModal");
   const peersModalTitle = document.getElementById("peersModalTitle");
+  const selfFingerprintBadge = document.getElementById("selfFingerprintBadge");
   const nicknameForm = document.getElementById("nicknameForm");
   const nicknameInput = document.getElementById("nicknameInput");
   const peersList = document.getElementById("peersList");
@@ -192,40 +318,69 @@
     return code;
   }
 
-  function getSavedRoomNamesMap() {
+  function loadInitialDeviceName() {
+    const direct = (storageGet(DEVICE_NAME_KEY) || "").trim().slice(0, 24);
+    if (direct) return direct;
+    // Migrate any legacy per-room nickname once so existing users keep their device alias.
     try {
-      const obj = JSON.parse(localStorage.getItem(ROOM_NAMES_KEY) || "{}");
-      return obj && typeof obj === "object" ? obj : {};
-    } catch (_) {
-      return {};
-    }
+      const legacy = JSON.parse(storageGet(ROOM_NAMES_KEY) || "{}");
+      if (legacy && typeof legacy === "object") {
+        for (const val of Object.values(legacy)) {
+          if (typeof val === "string" && val.trim()) {
+            const migrated = val.trim().slice(0, 24);
+            storageSet(DEVICE_NAME_KEY, migrated);
+            return migrated;
+          }
+        }
+      }
+    } catch (_) {}
+    return "";
   }
 
-  function getSavedRoomNickname(roomId) {
-    if (!roomId) return "";
-    const map = getSavedRoomNamesMap();
-    return typeof map[roomId] === "string" ? map[roomId].trim() : "";
+  let activeCustomName = loadInitialDeviceName();
+
+  function getSavedDeviceName() {
+    return activeCustomName;
   }
 
-  function saveRoomNickname(roomId, name) {
-    if (!roomId) return;
-    const map = getSavedRoomNamesMap();
+  function saveGlobalDeviceName(name) {
     const cleaned = (name || "").trim().slice(0, 24);
+    activeCustomName = cleaned;
     if (cleaned) {
-      map[roomId] = cleaned;
+      storageSet(DEVICE_NAME_KEY, cleaned);
     } else {
-      delete map[roomId];
+      storageRemove(DEVICE_NAME_KEY);
     }
-    localStorage.setItem(ROOM_NAMES_KEY, JSON.stringify(map));
   }
 
-  function getMyDisplayName(roomId) {
-    return getSavedRoomNickname(roomId || currentRoom) || myDeviceLabel;
+  function syncActiveDeviceName(name) {
+    const cleaned = (name || "").trim().slice(0, 24);
+    const effective = cleaned === myDeviceLabel ? "" : cleaned;
+    saveGlobalDeviceName(effective);
+    if (nicknameInput && document.activeElement !== nicknameInput && !peersModal.classList.contains("hidden")) {
+      nicknameInput.value = effective;
+    }
+  }
+
+  function updateSelfFingerprintBadge() {
+    if (!selfFingerprintBadge) return;
+    const tag = shortPeerTag(myFingerprint);
+    selfFingerprintBadge.textContent = tag ? `${myDeviceLabel} · ${tag}` : myDeviceLabel;
+  }
+
+  function getMyDisplayName() {
+    return activeCustomName || myDeviceLabel;
+  }
+
+  function getMyMessageSenderName() {
+    if (activeCustomName) return activeCustomName;
+    const tag = shortPeerTag(myFingerprint);
+    return tag ? `${myDeviceLabel} (${tag})` : myDeviceLabel;
   }
 
   function getRecentRooms() {
     try {
-      const list = JSON.parse(localStorage.getItem(RECENT_KEY) || "[]");
+      const list = JSON.parse(storageGet(RECENT_KEY) || "[]");
       return Array.isArray(list) ? list : [];
     } catch (_) {
       return [];
@@ -235,7 +390,7 @@
   function saveRecentRoom(roomId) {
     const list = getRecentRooms().filter((r) => r !== roomId);
     list.unshift(roomId);
-    localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, MAX_RECENT)));
+    storageSet(RECENT_KEY, JSON.stringify(list.slice(0, MAX_RECENT)));
   }
 
   function renderRecentRooms() {
@@ -443,16 +598,40 @@
     }
   }
 
-  function shortPeerTag(peerId) {
-    if (!peerId) return "";
-    const clean = peerId.replace(/^p-/, "");
-    return "#" + clean.slice(-4);
+  const AVATAR_PALETTE = [
+    { bg: "#e0e7ff", fg: "#3730a3" },
+    { bg: "#fef3c7", fg: "#92400e" },
+    { bg: "#fce7f3", fg: "#9d174d" },
+    { bg: "#e0f2fe", fg: "#075985" },
+    { bg: "#f3e8ff", fg: "#6b21a8" },
+    { bg: "#ccfbf1", fg: "#115e59" },
+    { bg: "#ffedd5", fg: "#9a3412" },
+    { bg: "#ecfccb", fg: "#3f6212" },
+  ];
+
+  function peerAvatarColor(seed) {
+    if (!seed) return AVATAR_PALETTE[0];
+    let h = 0;
+    for (let i = 0; i < seed.length; i++) {
+      h = (h * 31 + seed.charCodeAt(i)) >>> 0;
+    }
+    return AVATAR_PALETTE[h % AVATAR_PALETTE.length];
+  }
+
+  function shortPeerTag(idOrFp) {
+    if (!idOrFp) return "";
+    const raw = String(idOrFp).trim();
+    if (/^[0-9a-f]{8,64}$/i.test(raw)) {
+      return "#" + raw.slice(0, 4).toUpperCase();
+    }
+    const clean = raw.replace(/^p-/, "");
+    return "#" + clean.slice(-4).toUpperCase();
   }
 
   function formatPeerDisplay(info) {
     if (!info) return "未知设备";
     const name = info.name || info.device || "设备";
-    const tag = shortPeerTag(info.id);
+    const tag = shortPeerTag(info.fingerprint || info.id);
     if (info.name && info.device && info.name !== info.device) {
       return name;
     }
@@ -493,12 +672,24 @@
     }
   }
 
-  function connectSSE(roomId) {
+  async function connectSSE(roomId) {
     if (eventSource) {
       eventSource.close();
+      eventSource = null;
     }
-    const myName = getMyDisplayName(roomId);
-    const url = `/api/rooms/${encodeURIComponent(roomId)}/events?peerId=${encodeURIComponent(myPeerId)}&device=${encodeURIComponent(myDeviceLabel)}&name=${encodeURIComponent(myName)}`;
+    await fingerprintReady;
+    if (currentRoom !== roomId) return;
+
+    const myName = getMyDisplayName();
+    const params = new URLSearchParams({
+      peerId: myPeerId,
+      device: myDeviceLabel,
+      name: myName,
+    });
+    if (myFingerprint) {
+      params.set("fp", myFingerprint);
+    }
+    const url = `/api/rooms/${encodeURIComponent(roomId)}/events?${params.toString()}`;
     const es = new EventSource(url);
     eventSource = es;
 
@@ -515,18 +706,18 @@
         updateTTLDisplay();
         mergeServerMessages(snap.messages || [], roomSyncHistory);
         updateFileExpirations();
-        if (!peersModal.classList.contains("hidden")) renderPeersList();
 
-        // If EventSource auto-reconnected with a stale URL after a rename, re-sync saved nickname
-        const desiredName = getMyDisplayName(roomId);
+        // Adopt server-cached alias for this browser fingerprint (works even in incognito)
         const serverSelf = onlinePeerInfos.find((p) => p.id === myPeerId);
-        if (serverSelf && serverSelf.name !== desiredName) {
-          fetch(`/api/rooms/${encodeURIComponent(roomId)}/rename`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ peerId: myPeerId, name: getSavedRoomNickname(roomId) }),
-          }).catch(() => {});
+        if (serverSelf && serverSelf.name) {
+          if (serverSelf.name !== serverSelf.device) {
+            syncActiveDeviceName(serverSelf.name);
+          } else if (activeCustomName) {
+            // Alias was cleared remotely
+            syncActiveDeviceName("");
+          }
         }
+        if (!peersModal.classList.contains("hidden")) renderPeersList();
       } catch (_) {}
     });
 
@@ -558,18 +749,27 @@
         setConnState("online", `${count} 台在线`);
         if (!peersModal.classList.contains("hidden")) renderPeersList();
 
-        if (data.actor && data.actor.id && data.actor.id !== myPeerId) {
-          const who = formatPeerDisplay(data.actor);
-          if (data.action === "join") {
-            const msg = `🔔 新设备加入：${who}（当前 ${count} 台在线）`;
-            showPresenceBanner("join", msg);
-            appendSystemNotice("join", `🔔 ${who} 加入了房间`);
-          } else if (data.action === "leave") {
-            const msg = `👋 设备离开：${who}（当前 ${count} 台在线）`;
-            showPresenceBanner("leave", msg);
-            appendSystemNotice("leave", `${who} 离开了房间`);
-          } else if (data.action === "rename") {
-            appendSystemNotice("leave", `设备已改名为「${data.actor.name || who}」`);
+        if (data.actor && data.actor.id) {
+          const isSelfActor =
+            data.actor.id === myPeerId || (myFingerprint && data.actor.fingerprint === myFingerprint);
+          if (data.action === "rename" && isSelfActor) {
+            const nextAlias =
+              data.actor.name && data.actor.name !== data.actor.device ? data.actor.name : "";
+            syncActiveDeviceName(nextAlias);
+            if (!peersModal.classList.contains("hidden")) renderPeersList();
+          } else if (data.actor.id !== myPeerId) {
+            const who = formatPeerDisplay(data.actor);
+            if (data.action === "join") {
+              const msg = `🔔 新设备加入：${who}（当前 ${count} 台在线）`;
+              showPresenceBanner("join", msg);
+              appendSystemNotice("join", `🔔 ${who} 加入了房间`);
+            } else if (data.action === "leave") {
+              const msg = `👋 设备离开：${who}（当前 ${count} 台在线）`;
+              showPresenceBanner("leave", msg);
+              appendSystemNotice("leave", `${who} 离开了房间`);
+            } else if (data.action === "rename") {
+              appendSystemNotice("leave", `设备已改名为「${data.actor.name || who}」`);
+            }
           }
         }
       } catch (_) {}
@@ -1019,7 +1219,7 @@
       const res = await fetch(`/api/rooms/${encodeURIComponent(currentRoom)}/text`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, clientId, senderName: getMyDisplayName(currentRoom) }),
+        body: JSON.stringify({ text, clientId, senderName: getMyMessageSenderName() }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -1229,7 +1429,7 @@
       const fd = new FormData();
       // Always append metadata fields before file so server MultipartReader streams cleanly
       fd.append("clientId", clientId);
-      fd.append("senderName", getMyDisplayName(currentRoom));
+      fd.append("senderName", getMyMessageSenderName());
       fd.append("file", file, fallbackName);
       xhr.send(fd);
     });
@@ -1270,15 +1470,20 @@
   }
 
   // Online Peers & Nickname Modal
+  let editingRemarkPeerId = "";
+
   function openPeersModal() {
     if (!currentRoom) return;
-    nicknameInput.value = getSavedRoomNickname(currentRoom);
+    editingRemarkPeerId = "";
+    updateSelfFingerprintBadge();
+    nicknameInput.value = getSavedDeviceName();
     nicknameInput.placeholder = `留空默认显示：${myDeviceLabel}`;
     renderPeersList();
     peersModal.classList.remove("hidden");
   }
 
   function closePeersModal() {
+    editingRemarkPeerId = "";
     peersModal.classList.add("hidden");
   }
 
@@ -1312,10 +1517,42 @@
     roomSettingsModal.classList.add("hidden");
   }
 
+  async function submitPeerRename(targetInfo, rawName) {
+    if (!currentRoom || !targetInfo) return false;
+    const cleaned = (rawName || "").trim().slice(0, 24);
+    try {
+      const res = await fetch(`/api/rooms/${encodeURIComponent(currentRoom)}/rename`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          peerId: targetInfo.id,
+          fingerprint: targetInfo.fingerprint || "",
+          name: cleaned,
+        }),
+      });
+      if (!res.ok) {
+        showToast("保存备注失败，请重试", true);
+        return false;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (Array.isArray(data.peerInfos) && data.peerInfos.length > 0) {
+        onlinePeerInfos = data.peerInfos;
+      }
+      editingRemarkPeerId = "";
+      renderPeersList();
+      const shown = cleaned || targetInfo.device || "默认设备名";
+      showToast(cleaned ? `已记住设备备注「${shown}」` : `已清除备注，恢复「${shown}」`);
+      return true;
+    } catch (_) {
+      showToast("网络异常，保存备注失败", true);
+      return false;
+    }
+  }
+
   function renderPeersList() {
     const list = onlinePeerInfos.length
       ? onlinePeerInfos
-      : [{ id: myPeerId, name: getMyDisplayName(currentRoom), device: myDeviceLabel }];
+      : [{ id: myPeerId, fingerprint: myFingerprint, name: getMyDisplayName(), device: myDeviceLabel }];
 
     peersModalTitle.textContent = `在线设备 (${list.length})`;
     peersList.innerHTML = "";
@@ -1325,12 +1562,18 @@
     for (const info of sorted) {
       const isSelf = info.id === myPeerId;
       const displayName = info.name || info.device || "未知设备";
+      const fpTag = shortPeerTag(info.fingerprint || info.id);
       const item = document.createElement("div");
       item.className = "peer-item" + (isSelf ? " self" : "");
 
       const avatar = document.createElement("div");
       avatar.className = "peer-avatar";
       avatar.textContent = Array.from(displayName)[0] || "设";
+      if (!isSelf) {
+        const pal = peerAvatarColor(info.fingerprint || info.id);
+        avatar.style.background = pal.bg;
+        avatar.style.color = pal.fg;
+      }
 
       const infoBox = document.createElement("div");
       infoBox.className = "peer-info";
@@ -1352,7 +1595,7 @@
 
       const subEl = document.createElement("div");
       subEl.className = "peer-sub";
-      subEl.textContent = `${info.device || "设备"} · ${shortPeerTag(info.id)}`;
+      subEl.textContent = `${info.device || "设备"} · ${fpTag}`;
 
       infoBox.appendChild(nameRow);
       infoBox.appendChild(subEl);
@@ -1361,10 +1604,56 @@
       item.appendChild(infoBox);
 
       if (!isSelf) {
-        const connTag = document.createElement("span");
-        connTag.className = "peer-conn-tag relay";
-        connTag.textContent = "☁️ 中继";
-        item.appendChild(connTag);
+        const actions = document.createElement("div");
+        actions.className = "peer-actions";
+
+        const remarkBtn = document.createElement("button");
+        remarkBtn.type = "button";
+        remarkBtn.className = "peer-remark-btn";
+        remarkBtn.textContent = editingRemarkPeerId === info.id ? "取消" : "备注";
+        remarkBtn.title = "为这台设备的浏览器指纹设置备注名";
+        remarkBtn.addEventListener("click", () => {
+          editingRemarkPeerId = editingRemarkPeerId === info.id ? "" : info.id;
+          renderPeersList();
+        });
+        actions.appendChild(remarkBtn);
+        item.appendChild(actions);
+
+        if (editingRemarkPeerId === info.id) {
+          const form = document.createElement("form");
+          form.className = "peer-remark-form";
+          const input = document.createElement("input");
+          input.type = "text";
+          input.className = "peer-remark-input";
+          input.maxLength = 24;
+          input.autocomplete = "off";
+          input.placeholder = `给 ${info.device || "此设备"} 备注（留空清除）`;
+          input.value = info.name && info.name !== info.device ? info.name : "";
+
+          const saveBtn = document.createElement("button");
+          saveBtn.type = "submit";
+          saveBtn.className = "btn btn-primary btn-sm";
+          saveBtn.textContent = "保存";
+
+          form.addEventListener("submit", async (e) => {
+            e.preventDefault();
+            saveBtn.disabled = true;
+            await submitPeerRename(info, input.value);
+            saveBtn.disabled = false;
+          });
+          input.addEventListener("keydown", (e) => {
+            if (e.key === "Escape") {
+              e.stopPropagation();
+              editingRemarkPeerId = "";
+              renderPeersList();
+            }
+          });
+
+          form.appendChild(input);
+          form.appendChild(saveBtn);
+          item.appendChild(form);
+          requestAnimationFrame(() => input.focus());
+        }
       }
 
       peersList.appendChild(item);
@@ -1383,7 +1672,7 @@
   });
 
   clearRecentBtn.addEventListener("click", () => {
-    localStorage.removeItem(RECENT_KEY);
+    storageRemove(RECENT_KEY);
     renderRecentRooms();
   });
 
@@ -1419,10 +1708,11 @@
         showToast("设置保存失败，请重试", true);
         return;
       }
+      const alreadySyncedBySSE = roomSyncHistory === nextVal;
       roomSyncHistory = nextVal;
       updateSyncHistoryUI();
       showToast(nextVal ? "已开启历史记录同步" : "已关闭历史同步（隐私保护）");
-      if (nextVal) {
+      if (nextVal && !alreadySyncedBySSE) {
         syncRoomSnapshot();
       }
     } catch (_) {
@@ -1440,15 +1730,16 @@
   nicknameForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!currentRoom) return;
+    await fingerprintReady;
     const raw = nicknameInput.value.trim().slice(0, 24);
-    saveRoomNickname(currentRoom, raw);
-    const effectiveName = getMyDisplayName(currentRoom);
+    saveGlobalDeviceName(raw);
+    const effectiveName = getMyDisplayName();
 
     try {
       const res = await fetch(`/api/rooms/${encodeURIComponent(currentRoom)}/rename`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ peerId: myPeerId, name: raw }),
+        body: JSON.stringify({ peerId: myPeerId, fingerprint: myFingerprint, name: raw }),
       });
       if (res.ok) {
         const data = await res.json().catch(() => ({}));
@@ -1460,7 +1751,7 @@
         }
         renderPeersList();
         nicknameInput.blur();
-        showToast(raw ? `本房间昵称已保存为「${effectiveName}」` : `已恢复默认设备名「${effectiveName}」`);
+        showToast(raw ? `设备名已全局保存为「${effectiveName}」` : `已恢复默认设备名「${effectiveName}」`);
       } else {
         showToast("保存失败，请重试", true);
       }
